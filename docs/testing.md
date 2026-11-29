@@ -388,20 +388,23 @@ moving the operation to that owner.
 | Type | Why the fields cross the boundary |
 |---|---|
 | `ShareLink`, `OperationCreateRequest`, `ApiOutputStatus` | Serialized records: share links use the ID as a stable sort tie-break; the agent and harness read their wire payloads. |
-| `ShardMetrics`, `EgressFabricShardStatus`, `GeneralizedSinkMetrics` | Backend observations fill the shard snapshot. Status records and live sink counters feed reports and harness assertions. Iteration accounting stays with `ShardMetrics`. |
+| `ShardMetrics`, `EgressFabricShardStatus` | Egress backends fill a shard observation; SRT also reads the owner rows for its final counters. Capacity reporting reads the published status. The shard owns iteration accounting. |
 | `LeafCommon::output_id` | Immutable key for the RTMP connecting-leaf sweep. The leaf still owns progress and scheduling transitions. |
 | `Payload::bytes` | Immutable segment or init bytes for the demuxer and validator. `Payload` still owns the private budget permits until drop; moving codec actions into it would couple accounting to codecs. |
 | `TsDemuxer` | A push parser hands off probe and topology results through output drains. Consumers do not obtain parser state. |
-| `MixedScenarioPlan`, `PauseWatch`, `Checks`, `RunMetadata`, `HostProbeReport` | Harness scenario inputs and result records passed between runners, probes, and reports. |
-| `BranchMatrixEnv`, `ResourceSweepEnv`, `ResourceEgressScenario`, xtask `Scope`, `Service`, `Policy` | Parsed configuration and selectors. The callers use them to choose scenarios, deployment options, and audit rules. |
+| `MixedScenarioPlan`, `PauseWatch` | Scenario plans provide execution inputs. Completed pause-watch results provide the observations used for verdicts and reports. |
+| `BranchMatrixEnv`, `ResourceSweepEnv`, `ResourceEgressScenario`, xtask `Scope`, `Service`, `Policy` | Scenario inputs, artifact destinations, and command policy. Matrix and sweep runners override related paths and parameters before launch, not on live resources. xtask reads package selections, deployment settings, and audit rules. |
 | `RawSrtSink::paused` | Harness fault control, not a data field: the operation pauses application delivery but keeps transport alive. The sink owns the atomic flag and teardown. |
 
 ### Deliberate layout
 
 | Shallow modules | Reason |
 |---|---|
-| `restream::{api::state, application::services, db, diag::checks}` | HTTP handlers share the state boundary; operations are grouped by service; queries and independent diagnostic checks have one entry surface each. |
-| `restream_agent_contract`, `restream_core`, `restream_core::codec`, `restream_moq`, `restream_rtmp`, `restream_sync` | Library façades expose shared types and operations. Another forwarding layer would hide no state. |
+| `restream::api::state` | Composes the state shared by HTTP handlers. Some methods still forward to services; the exception is for the shared state boundary, not for every method on it. |
+| `restream::application::services` | Groups use-case operations by service. |
+| `restream::db` | Owns SQLite connection policy and persistence queries. Callers use both repository modules and root re-exports. |
+| `restream::diag::checks` | Exposes independent checks to the diagnostic runner. |
+| `restream_agent_contract`, `restream_core`, `restream_core::codec`, `restream_moq`, `restream_rtmp`, `restream_sync` | Expose shared contract types, protocol operations, and synchronization primitives. The lint counts visible functions; it does not show which exports are unnecessary. |
 | `restream_domain::domain` and `domain::output_spec` | Domain rules and their output configuration types belong together. |
 | `restream_engine::{config, hls::upload_policy, ingest_registry, srt::ingress_media}` | Keep engine policy separate from workers; share upload policy without a worker dependency; keep ingest state and SRT media operations at their respective owners. |
 | `restream_sync::ring_buffer` | Reader, migration, and publisher operations act on the same ring. |
@@ -409,9 +412,9 @@ moving the operation to that owner.
 
 | Wide directories | Reason |
 |---|---|
-| `crates/restream-engine/{benches,src}` | Workload-specific benches and independent engine components do not need extra owners. |
+| `crates/restream-engine/{benches,src}` | Benchmarks are grouped by workload. Engine sources include protocol components, shared owners, and files that implement different parts of `MediaEngine`. Directory width alone does not identify a better owner. |
 | `crates/restream-engine/src/{egress,egress/backends,srt}` | Fabric primitives, backends, and SRT components stay under their runtime or protocol boundary. |
-| `crates/test_harness/src/test_harness{,/resource_sweep}` | Scenarios and sweep phases share a driver, not a production dependency. |
+| `crates/test_harness/src/test_harness{,/resource_sweep}` | Keep scenario runners and shared test support with the harness driver. The harness uses production contracts and runtime components to exercise the real behavior. |
 | `crates/xtask/src` | Separate commands remain discoverable next to shared tooling. |
 | `src/{api,api/runtime_views,application,db,infrastructure/bootstrap}` | Keep routes and projections, services, queries, and startup composition at their current boundaries. |
 | `tests{,/api}` | Group integration binaries and API contract cases by the surface under test. |

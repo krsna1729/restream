@@ -277,7 +277,6 @@ async fn summary_groups_samples_by_rung() {
             bitrate_label: "8M".to_string(),
             peer_mode: "sink".to_string(),
             peer_targets: vec!["127.0.0.1".to_string()],
-            peer_state: None,
             build: None,
             lifecycle: "isolated".to_string(),
             topology_kind: "loopback".to_string(),
@@ -288,6 +287,7 @@ async fn summary_groups_samples_by_rung() {
             egress_counts: vec![100, 300],
             scenario_filter: vec!["egress-growth-source-srt".to_string()],
         },
+        None,
     );
     let meta = |outputs: usize| ResourceScenarioMeta {
         scenario: "egress-growth-source-srt",
@@ -379,7 +379,6 @@ async fn a_rung_change_resets_counter_history() {
             bitrate_label: "8M".to_string(),
             peer_mode: "sink".to_string(),
             peer_targets: vec!["127.0.0.1".to_string()],
-            peer_state: None,
             build: None,
             lifecycle: "isolated".to_string(),
             topology_kind: "loopback".to_string(),
@@ -390,6 +389,7 @@ async fn a_rung_change_resets_counter_history() {
             egress_counts: vec![100, 300],
             scenario_filter: vec!["egress-growth-source-srt".to_string()],
         },
+        None,
     );
     let meta = |outputs: usize| ResourceScenarioMeta {
         scenario: "egress-growth-source-srt",
@@ -696,7 +696,6 @@ async fn a_short_rated_window_is_not_a_baseline() {
             bitrate_label: "8M".to_string(),
             peer_mode: "sink".to_string(),
             peer_targets: vec!["127.0.0.1".to_string()],
-            peer_state: None,
             build: None,
             lifecycle: "isolated".to_string(),
             topology_kind: "loopback".to_string(),
@@ -707,6 +706,7 @@ async fn a_short_rated_window_is_not_a_baseline() {
             egress_counts: vec![100],
             scenario_filter: vec!["egress-growth-source-srt".to_string()],
         },
+        None,
     );
     let meta = ResourceScenarioMeta {
         scenario: "egress-growth-source-srt",

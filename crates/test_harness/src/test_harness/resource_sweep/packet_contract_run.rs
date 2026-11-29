@@ -7,8 +7,6 @@ use serde_json::{Value, json};
 
 use super::ResourceSweepEnv;
 
-use super::config::PeerStateConfig;
-
 /// Run-level metadata every artifact carries, so a result can never be read
 /// without its tree, workload and environment.
 pub(super) struct RunMetadata {
@@ -33,9 +31,6 @@ pub(super) struct RunMetadata {
     pub(super) bitrate_label: String,
     pub(super) peer_mode: String,
     pub(super) peer_targets: Vec<String>,
-    /// Present only when the rung points at remote sink peers, in which case
-    /// their state endpoints gate the rung's validity.
-    pub(super) peer_state: Option<PeerStateConfig>,
     pub(super) sample_secs: u64,
     pub(super) settle_secs: u64,
     pub(super) sample_interval_ms: u64,
@@ -61,7 +56,6 @@ impl RunMetadata {
             bitrate_label: env.bitrate.clone(),
             peer_mode: env.peer_mode.as_str().to_string(),
             peer_targets: env.srt_peer_targets(),
-            peer_state: env.peer_state_config(),
             sample_secs: env.sample_secs,
             settle_secs: env.settle_secs,
             sample_interval_ms: env.sample_interval_ms,
@@ -78,7 +72,7 @@ impl RunMetadata {
         }
     }
 
-    pub(super) fn to_json(&self) -> Value {
+    pub(super) fn to_json(&self, peer_endpoint: Option<(&[String], u16)>) -> Value {
         json!({
             "generatedAt": restream_domain::timestamp::now_rfc3339(),
             "gitSha": self.git_sha,
@@ -96,9 +90,9 @@ impl RunMetadata {
             "topologyKind": self.topology_kind,
             "topologyNetns": self.topology_netns,
             "peerTargets": self.peer_targets,
-            "peerStateEndpoint": self.peer_state.as_ref().map(|state| json!({
-                "hosts": state.hosts,
-                "port": state.port,
+            "peerStateEndpoint": peer_endpoint.map(|(hosts, port)| json!({
+                "hosts": hosts,
+                "port": port,
             })),
             "sampleSecs": self.sample_secs,
             "settleSecs": self.settle_secs,

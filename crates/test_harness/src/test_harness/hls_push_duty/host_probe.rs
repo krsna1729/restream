@@ -38,7 +38,7 @@ pub(crate) struct HostProbeReport {
     pub max_cpu_gap_us: u64,
     /// The longest overshoot of a requested sleep: a wall-only stall (the
     /// guest knew the thread was parked), reported for context.
-    pub wake_delay_max_us: u64,
+    wake_delay_max_us: u64,
 }
 
 impl HostProbeReport {
@@ -56,6 +56,10 @@ impl HostProbeReport {
         }
         self.max_wall_gap_us = self.max_wall_gap_us.max(wall_ns / 1_000);
         self.max_cpu_gap_us = self.max_cpu_gap_us.max(cpu_ns / 1_000);
+    }
+
+    fn record_wake_delay(&mut self, delay_us: u64) {
+        self.wake_delay_max_us = self.wake_delay_max_us.max(delay_us);
     }
 }
 
@@ -139,7 +143,7 @@ fn run(
         let wake_at = Instant::now() + sleep;
         thread::sleep(sleep);
         let delay = Instant::now().duration_since(wake_at).as_micros() as u64;
-        report.wake_delay_max_us = report.wake_delay_max_us.max(delay);
+        report.record_wake_delay(delay);
         if stop.load(Ordering::Acquire) {
             break;
         }

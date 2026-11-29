@@ -40,8 +40,8 @@ const MOQ_TLS_KEY_ENV: &str = "RESTREAM_MOQ_TLS_KEY";
 /// Accumulates named checks and the failure messages a red run reports.
 pub(crate) struct Checks {
     mode: &'static str,
-    pub(crate) rows: Vec<Value>,
-    pub(crate) failures: Vec<String>,
+    rows: Vec<Value>,
+    failures: Vec<String>,
 }
 
 impl Checks {
@@ -60,6 +60,21 @@ impl Checks {
         println!("[{}] {}", self.mode, json!({"check": id, "ok": ok}));
         self.rows
             .push(json!({"id": id, "ok": ok, "detail": detail}));
+    }
+
+    pub(crate) fn record_fallback(&mut self, id: &str, detail: Value) {
+        println!("[{}] {}", self.mode, json!({"check": id, "fallback": true}));
+        self.rows
+            .push(json!({"id": id, "ok": null, "fallback": true, "detail": detail}));
+    }
+
+    pub(crate) fn finish(self, outcome: Result<(), String>) -> (bool, Vec<Value>, Vec<String>) {
+        let passed = outcome.is_ok() && self.failures.is_empty();
+        let mut failures = self.failures;
+        if let Err(error) = outcome {
+            failures.push(format!("aborted: {error}"));
+        }
+        (passed, self.rows, failures)
     }
 
     /// Record an FFprobe read of a relay path against the relay contract.
@@ -220,11 +235,7 @@ pub(crate) async fn run_moq_relay_interop() -> Result<Value, String> {
     let outcome = session.execute().await;
     session.shutdown().await;
 
-    let passed = outcome.is_ok() && session.checks.failures.is_empty();
-    let mut failures = std::mem::take(&mut session.checks.failures);
-    if let Err(error) = &outcome {
-        failures.push(format!("aborted: {error}"));
-    }
+    let (passed, rows, failures) = session.checks.finish(outcome);
     let report = json!({
         "passed": passed,
         "mode": MODE,
@@ -239,7 +250,7 @@ pub(crate) async fn run_moq_relay_interop() -> Result<Value, String> {
             "relayPorts": relay_ports.to_json(),
         },
         "phases": Value::Object(std::mem::take(&mut session.report)),
-        "checks": std::mem::take(&mut session.checks.rows),
+        "checks": rows,
         "failedChecks": failures,
         "wallClockSecs": round3(started.elapsed().as_secs_f64()),
     });

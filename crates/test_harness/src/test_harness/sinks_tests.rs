@@ -41,3 +41,53 @@ fn sequence_headers_are_recognized_in_both_tag_forms() {
     assert!(!video_is_keyframe(0x27));
     assert!(!video_is_keyframe(0xa1));
 }
+
+#[test]
+fn generalized_sink_rejects_equal_video_dts() {
+    let metrics = GeneralizedSinkMetrics::default();
+    metrics.observe_video(&[0x17, 1], 10);
+    metrics.observe_video(&[0x27, 1], 10);
+    assert!(
+        !metrics.dts_monotone(),
+        "FFmpeg rejects equal DTS as non-monotonic; harness must too"
+    );
+}
+
+#[test]
+fn generalized_sink_ignores_video_sequence_headers_for_dts() {
+    let metrics = GeneralizedSinkMetrics::default();
+    metrics.observe_video(&[0x17, 1], 10);
+    metrics.observe_video(&[0x17, 0], 10);
+    metrics.observe_video(&[0x27, 1], 11);
+    let summary = metrics.summary();
+    assert_eq!(summary["dtsMonotone"], true);
+    assert_eq!(summary["videoCount"], 2);
+    assert_eq!(summary["keyframeCount"], 1);
+}
+
+#[test]
+fn connection_counters_only_sample_live_connections() {
+    let metrics = GeneralizedSinkMetrics::counting_only();
+    let first = metrics.register_connection();
+    let second = metrics.register_connection();
+    first.note_read(11);
+    second.note_read(29);
+    assert_eq!(metrics.per_connection_bytes(), [11, 29]);
+    drop(first);
+    assert_eq!(metrics.per_connection_bytes(), [29]);
+    assert_eq!(metrics.summary()["connections"], 2);
+}
+
+#[test]
+fn counting_only_keeps_traffic_and_video_progress_without_packet_history() {
+    let metrics = GeneralizedSinkMetrics::counting_only();
+    metrics.observe_video(&[0x17, 1], 50);
+    metrics.observe_audio(&[0xaf, 1, 0xff, 0xf0], 60);
+    metrics.observe_video(&[0x27, 1], 90);
+    let summary = metrics.summary();
+    assert_eq!(summary["messages"], 3);
+    assert_eq!(summary["bytes"], 8);
+    assert_eq!(summary["mediaProgressMs"], 40);
+    assert_eq!(summary["videoCount"], 0);
+    assert_eq!(summary["audioRawPackets"], 0);
+}

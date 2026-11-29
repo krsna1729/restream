@@ -21,7 +21,7 @@ pub(crate) struct SinkPacket {
 pub(crate) struct GeneralizedSinkMetrics {
     pub(crate) connections: AtomicUsize,
     pub(crate) publishing: AtomicUsize,
-    pub(crate) messages: AtomicU64,
+    messages: AtomicU64,
     pub(crate) bytes: AtomicU64,
     pub(crate) video_count: AtomicU64,
     pub(crate) audio_count: AtomicU64,
@@ -35,28 +35,33 @@ pub(crate) struct GeneralizedSinkMetrics {
     /// timestamp it survives a re-anchor (a pull restart, or a discontinuity
     /// moving the timeline backwards) instead of freezing.
     pub(crate) media_progress_ms: AtomicU64,
-    pub(crate) packets: Mutex<Vec<SinkPacket>>,
-    pub(crate) video_codec: Mutex<Option<String>>,
-    pub(crate) audio_codec: Mutex<Option<String>>,
+    packets: Mutex<Vec<SinkPacket>>,
+    video_codec: Mutex<Option<String>>,
+    audio_codec: Mutex<Option<String>>,
     /// Record per-packet history and codecs (correctness probes). Scale runs
     /// use `counting_only`: a shared, ever-growing history behind one mutex
     /// would make the sink, not Restream, the bottleneck.
-    pub(crate) record_packets: bool,
+    record_packets: bool,
     /// Cumulative wire bytes read per accepted connection, in accept order.
-    pub(crate) per_connection: Mutex<Vec<Arc<AtomicU64>>>,
+    per_connection: Mutex<Vec<Arc<AtomicU64>>>,
 }
 
 /// Removes a connection's byte counter when its handler returns, so a closed
 /// connection stops counting as a destination.
 struct ConnectionCounter<'a> {
     metrics: &'a GeneralizedSinkMetrics,
-    bytes: &'a Arc<AtomicU64>,
+    bytes: Arc<AtomicU64>,
+}
+
+impl ConnectionCounter<'_> {
+    fn note_read(&self, bytes: usize) {
+        self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
 }
 
 impl Drop for ConnectionCounter<'_> {
     fn drop(&mut self) {
-        restream_sync::lock::lock(&self.metrics.per_connection)
-            .retain(|bytes| !Arc::ptr_eq(bytes, self.bytes));
+        self.metrics.unregister_connection(&self.bytes);
     }
 }
 
@@ -86,6 +91,121 @@ impl GeneralizedSinkMetrics {
         if timestamp_ms > previous {
             self.media_progress_ms
                 .fetch_add(timestamp_ms - previous, Ordering::Relaxed);
+        }
+    }
+
+    fn register_connection(&self) -> ConnectionCounter<'_> {
+        self.connections.fetch_add(1, Ordering::Relaxed);
+        let bytes = Arc::new(AtomicU64::new(0));
+        restream_sync::lock::lock(&self.per_connection).push(bytes.clone());
+        ConnectionCounter {
+            metrics: self,
+            bytes,
+        }
+    }
+
+    fn unregister_connection(&self, counter: &Arc<AtomicU64>) {
+        restream_sync::lock::lock(&self.per_connection)
+            .retain(|bytes| !Arc::ptr_eq(bytes, counter));
+    }
+
+    fn note_publish_accepted(&self) {
+        self.publishing.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_message(&self, size: usize) {
+        self.messages.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(size as u64, Ordering::Relaxed);
+    }
+
+    fn observe_video(&self, data: &[u8], timestamp_ms: u64) {
+        self.note_message(data.len());
+        if !self.record_packets {
+            // Duty windows still use the media clock in counting-only mode.
+            self.note_video_time(timestamp_ms);
+            return;
+        }
+        let tag = data.first().copied().unwrap_or(0);
+        // Counting codec configuration as a frame or keyframe would let
+        // a delivery check pass on headers alone.
+        let is_sequence_header = video_is_sequence_header(data);
+        if !is_sequence_header {
+            self.video_count.fetch_add(1, Ordering::Relaxed);
+            if video_is_keyframe(tag) {
+                self.keyframe_count.fetch_add(1, Ordering::Relaxed);
+            }
+            // Media time, monotonic: a window's progress is the
+            // difference between two samples of it.
+            self.note_video_time(timestamp_ms);
+        }
+        if self.video_codec.lock().unwrap().is_none() {
+            let codec = if tag & 0x80 != 0 {
+                if data.len() >= 5 {
+                    match &data[1..5] {
+                        b"hvc1" => Some("hevc"),
+                        b"av01" => Some("av1"),
+                        b"vp09" => Some("vp9"),
+                        _ => Some("h264"),
+                    }
+                } else {
+                    None
+                }
+            } else {
+                match tag & 0x0F {
+                    7 => Some("h264"),
+                    12 => Some("hevc"),
+                    _ => None,
+                }
+            };
+            if let Some(c) = codec {
+                *self.video_codec.lock().unwrap() = Some(c.to_string());
+            }
+        }
+        if let Ok(mut pkts) = self.packets.lock() {
+            pkts.push(SinkPacket {
+                media_type: "video",
+                timestamp_ms,
+                audio_packet_type: None,
+                audio_has_adts_sync: false,
+                video_is_sequence_header: is_sequence_header,
+            });
+        }
+    }
+
+    fn observe_audio(&self, data: &[u8], timestamp_ms: u64) {
+        self.note_message(data.len());
+        if !self.record_packets {
+            return;
+        }
+        // As for video: an AAC sequence header is configuration,
+        // not audio.
+        let is_sequence_header = data.first().is_some_and(|tag| (tag >> 4) & 0x0F == 10)
+            && data.get(1).copied() == Some(0);
+        if !is_sequence_header {
+            self.audio_count.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.audio_codec.lock().unwrap().is_none()
+            && let Some(&tag) = data.first()
+        {
+            let codec = match (tag >> 4) & 0x0F {
+                10 => Some("aac"),
+                2 => Some("mp3"),
+                _ => None,
+            };
+            if let Some(c) = codec {
+                *self.audio_codec.lock().unwrap() = Some(c.to_string());
+            }
+        }
+        let audio_packet_type = data.get(1).copied();
+        let audio_has_adts_sync = data.len() >= 4 && data[2] == 0xFF && (data[3] & 0xF0) == 0xF0;
+        if let Ok(mut pkts) = self.packets.lock() {
+            pkts.push(SinkPacket {
+                media_type: "audio",
+                timestamp_ms,
+                audio_packet_type,
+                audio_has_adts_sync,
+                video_is_sequence_header: false,
+            });
         }
     }
 }
@@ -221,13 +341,7 @@ async fn handle_generalized_sink_client<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
-    metrics.connections.fetch_add(1, Ordering::Relaxed);
-    let wire_bytes = Arc::new(AtomicU64::new(0));
-    restream_sync::lock::lock(&metrics.per_connection).push(wire_bytes.clone());
-    let _registered = ConnectionCounter {
-        metrics: &metrics,
-        bytes: &wire_bytes,
-    };
+    let connection = metrics.register_connection();
     let mut handshake = Handshake::new(PeerType::Server);
     let mut buffer = vec![0u8; 64 * 1024];
     let remaining = loop {
@@ -235,7 +349,7 @@ where
             .read(&mut buffer)
             .await
             .map_err(|error| format!("RTMP handshake read: {error}"))?;
-        wire_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        connection.note_read(n);
         if n == 0 {
             return Err("socket closed during handshake".to_string());
         }
@@ -280,7 +394,7 @@ where
         if n == 0 {
             return Ok(());
         }
-        wire_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        connection.note_read(n);
         let results = session
             .handle_input(&buffer[..n])
             .map_err(|e| format!("{e:?}"))?;
@@ -317,119 +431,18 @@ where
                     let mut accepted = session
                         .accept_request(request_id)
                         .map_err(|e| format!("{e:?}"))?;
-                    metrics.publishing.fetch_add(1, Ordering::Relaxed);
+                    metrics.note_publish_accepted();
                     pending.extend(accepted.drain(..));
                 }
                 ServerSessionEvent::VideoDataReceived {
                     data, timestamp, ..
-                } if !metrics.record_packets => {
-                    metrics.messages.fetch_add(1, Ordering::Relaxed);
-                    metrics
-                        .bytes
-                        .fetch_add(data.len() as u64, Ordering::Relaxed);
-                    // The media clock is cheap and every duty mode's window
-                    // check reads it, so the counting-only arm keeps it too.
-                    metrics.note_video_time(timestamp.value as u64);
-                }
-                ServerSessionEvent::AudioDataReceived { data, .. } if !metrics.record_packets => {
-                    metrics.messages.fetch_add(1, Ordering::Relaxed);
-                    metrics
-                        .bytes
-                        .fetch_add(data.len() as u64, Ordering::Relaxed);
-                }
-                ServerSessionEvent::VideoDataReceived {
-                    data, timestamp, ..
                 } => {
-                    metrics.messages.fetch_add(1, Ordering::Relaxed);
-                    metrics
-                        .bytes
-                        .fetch_add(data.len() as u64, Ordering::Relaxed);
-                    let tag = data.first().copied().unwrap_or(0);
-                    // A sequence header is configuration, not media: counting
-                    // it as a video message and as a keyframe would let a
-                    // delivery check pass on headers alone.
-                    let is_sequence_header = video_is_sequence_header(&data);
-                    if !is_sequence_header {
-                        metrics.video_count.fetch_add(1, Ordering::Relaxed);
-                        if video_is_keyframe(tag) {
-                            metrics.keyframe_count.fetch_add(1, Ordering::Relaxed);
-                        }
-                        // Media time, monotonic: a window's progress is the
-                        // difference between two samples of it.
-                        metrics.note_video_time(timestamp.value as u64);
-                    }
-                    if metrics.video_codec.lock().unwrap().is_none() {
-                        let codec = if tag & 0x80 != 0 {
-                            if data.len() >= 5 {
-                                match &data[1..5] {
-                                    b"hvc1" => Some("hevc"),
-                                    b"av01" => Some("av1"),
-                                    b"vp09" => Some("vp9"),
-                                    _ => Some("h264"),
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            match tag & 0x0F {
-                                7 => Some("h264"),
-                                12 => Some("hevc"),
-                                _ => None,
-                            }
-                        };
-                        if let Some(c) = codec {
-                            *metrics.video_codec.lock().unwrap() = Some(c.to_string());
-                        }
-                    }
-                    if let Ok(mut pkts) = metrics.packets.lock() {
-                        pkts.push(SinkPacket {
-                            media_type: "video",
-                            timestamp_ms: timestamp.value as u64,
-                            audio_packet_type: None,
-                            audio_has_adts_sync: false,
-                            video_is_sequence_header: video_is_sequence_header(&data),
-                        });
-                    }
+                    metrics.observe_video(&data, timestamp.value as u64);
                 }
                 ServerSessionEvent::AudioDataReceived {
                     data, timestamp, ..
                 } => {
-                    metrics.messages.fetch_add(1, Ordering::Relaxed);
-                    metrics
-                        .bytes
-                        .fetch_add(data.len() as u64, Ordering::Relaxed);
-                    // As for video: an AAC sequence header is configuration,
-                    // not audio.
-                    let is_sequence_header =
-                        data.first().is_some_and(|tag| (tag >> 4) & 0x0F == 10)
-                            && data.get(1).copied() == Some(0);
-                    if !is_sequence_header {
-                        metrics.audio_count.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if metrics.audio_codec.lock().unwrap().is_none()
-                        && let Some(&tag) = data.first()
-                    {
-                        let codec = match (tag >> 4) & 0x0F {
-                            10 => Some("aac"),
-                            2 => Some("mp3"),
-                            _ => None,
-                        };
-                        if let Some(c) = codec {
-                            *metrics.audio_codec.lock().unwrap() = Some(c.to_string());
-                        }
-                    }
-                    let audio_packet_type = data.get(1).copied();
-                    let audio_has_adts_sync =
-                        data.len() >= 4 && data[2] == 0xFF && (data[3] & 0xF0) == 0xF0;
-                    if let Ok(mut pkts) = metrics.packets.lock() {
-                        pkts.push(SinkPacket {
-                            media_type: "audio",
-                            timestamp_ms: timestamp.value as u64,
-                            audio_packet_type,
-                            audio_has_adts_sync,
-                            video_is_sequence_header: false,
-                        });
-                    }
+                    metrics.observe_audio(&data, timestamp.value as u64);
                 }
                 _ => {}
             },

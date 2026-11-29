@@ -1,5 +1,40 @@
 use super::*;
 
+#[test]
+fn checks_report_passes_only_without_failure_or_abort() {
+    for (ok, outcome, expected) in [
+        (true, Ok(()), true),
+        (true, Err("setup failed"), false),
+        (false, Ok(()), false),
+        (false, Err("setup failed"), false),
+    ] {
+        let mut checks = Checks::new("test");
+        checks.record("sample", ok, json!(null));
+        checks.record_fallback("browser", json!("skipped"));
+        let (passed, _, _) = checks.finish(outcome.map_err(str::to_owned));
+        assert_eq!(passed, expected);
+    }
+}
+
+#[test]
+fn checks_report_preserves_fallback_rows_and_appends_abort_after_failures() {
+    let mut checks = Checks::new("test");
+    checks.record("first", false, json!(1));
+    checks.record_fallback("browser", json!("skipped"));
+    checks.record("second", false, json!(2));
+
+    let (_, rows, failures) = checks.finish(Err("setup failed".to_string()));
+    assert_eq!(
+        rows,
+        [
+            json!({"id": "first", "ok": false, "detail": 1}),
+            json!({"id": "browser", "ok": null, "fallback": true, "detail": "skipped"}),
+            json!({"id": "second", "ok": false, "detail": 2}),
+        ],
+    );
+    assert_eq!(failures, ["first: 1", "second: 2", "aborted: setup failed"]);
+}
+
 fn path_body(online: bool, source: &str, codecs: &[&str]) -> Value {
     json!({
         "name": "live",
