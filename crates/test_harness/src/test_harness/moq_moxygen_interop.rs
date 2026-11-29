@@ -270,11 +270,7 @@ pub(crate) async fn moq_moxygen_interop(args: &[String]) -> Result<Value, String
         relay.kill().await;
     }
 
-    let passed = outcome.is_ok() && checks.failures.is_empty();
-    let mut failures = std::mem::take(&mut checks.failures);
-    if let Err(error) = &outcome {
-        failures.push(format!("aborted: {error}"));
-    }
+    let (passed, rows, failures) = checks.finish(outcome);
     let report = json!({
         "passed": passed,
         "mode": MODE,
@@ -289,7 +285,7 @@ pub(crate) async fn moq_moxygen_interop(args: &[String]) -> Result<Value, String
             "inputFps": input_fps,
             "relayPorts": relays.iter().map(|relay| json!({"draft": relay.draft, "port": relay.port})).collect::<Vec<_>>(),
         },
-        "checks": std::mem::take(&mut checks.rows),
+        "checks": rows,
         "failedChecks": failures,
         "wallClockSecs": round3(started.elapsed().as_secs_f64()),
     });

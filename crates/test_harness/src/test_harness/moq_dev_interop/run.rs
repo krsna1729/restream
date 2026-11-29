@@ -130,11 +130,7 @@ pub(crate) async fn run_moq_dev_interop(options: DevOptions) -> Result<Value, St
         .map(|log| relay_sessions(&log))
         .unwrap_or_default();
 
-    let passed = outcome.is_ok() && session.checks.failures.is_empty();
-    let mut failures = std::mem::take(&mut session.checks.failures);
-    if let Err(error) = &outcome {
-        failures.push(format!("aborted: {error}"));
-    }
+    let (passed, rows, failures) = session.checks.finish(outcome);
     let report = json!({
         "passed": passed,
         "mode": MODE,
@@ -156,7 +152,7 @@ pub(crate) async fn run_moq_dev_interop(options: DevOptions) -> Result<Value, St
         },
         "relaySessions": relay_sessions.iter().map(RelaySession::to_json).collect::<Vec<_>>(),
         "phases": Value::Object(std::mem::take(&mut session.report)),
-        "checks": std::mem::take(&mut session.checks.rows),
+        "checks": rows,
         "failedChecks": failures,
         "wallClockSecs": round3(started.elapsed().as_secs_f64()),
     });
@@ -497,12 +493,7 @@ impl Session {
             match verdict {
                 BrowserVerdict::Pass => self.checks.record(&id, true, detail),
                 BrowserVerdict::Fail => self.checks.record(&id, false, detail),
-                BrowserVerdict::Fallback => {
-                    println!("[{MODE}] {}", json!({"check": id, "fallback": true}));
-                    self.checks
-                        .rows
-                        .push(json!({"id": id, "ok": null, "fallback": true, "detail": detail}));
-                }
+                BrowserVerdict::Fallback => self.checks.record_fallback(&id, detail),
             }
         }
     }

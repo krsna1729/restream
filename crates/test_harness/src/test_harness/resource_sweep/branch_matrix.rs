@@ -6,7 +6,6 @@ struct BranchMatrixEnv {
     summary_json: PathBuf,
     summary_csv: PathBuf,
     summary_md: PathBuf,
-    srt_variants: Vec<HarnessSrtCrypto>,
     scenario_filter: Option<HashSet<String>>,
 }
 
@@ -31,7 +30,6 @@ impl BranchMatrixEnv {
             summary_json: work_dir.join("branch-matrix-results.json"),
             summary_csv: work_dir.join("branch-matrix-results.csv"),
             summary_md: work_dir.join("branch-matrix-summary.md"),
-            srt_variants: vec![harness_srt_crypto_from_env()],
             scenario_filter: parse_string_set("BRANCH_MATRIX_SCENARIOS"),
             resource,
         })
@@ -50,20 +48,17 @@ pub(crate) async fn branch_matrix() -> Result<Value, String> {
 }
 
 pub(crate) async fn srt_crypto_matrix() -> Result<Value, String> {
-    let mut env = BranchMatrixEnv::from_env()?;
-    env.srt_variants =
+    let env = BranchMatrixEnv::from_env()?;
+    let variants =
         parse_srt_crypto_variants("SRT_CRYPTO_MATRIX_VARIANTS", "plaintext,enc16,enc24,enc32")?;
 
     let parent_work_dir = env.resource.work_dir.clone();
     let mut runs = Vec::new();
-    for crypto in env.srt_variants.clone() {
+    for crypto in variants {
         let mut variant_env = env.clone();
-        variant_env.resource.srt_crypto = crypto.clone();
-        apply_branch_matrix_work_dir(
-            &mut variant_env,
-            parent_work_dir.join(&crypto.label),
-            "branch-matrix",
-        );
+        let work_dir = parent_work_dir.join(&crypto.label);
+        variant_env.resource.srt_crypto = crypto;
+        apply_branch_matrix_work_dir(&mut variant_env, work_dir, "branch-matrix");
         runs.push(run_branch_matrix_variant(&variant_env).await?);
     }
 

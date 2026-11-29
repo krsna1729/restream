@@ -196,13 +196,13 @@ async fn peer_poll_latency_cannot_inflate_the_common_window() {
             bitrate_label: "8M".to_string(),
             peer_mode: "sink".to_string(),
             peer_targets: vec!["peer-a".to_string()],
-            peer_state: Some(peer_config),
             sample_secs: 10,
             settle_secs: 10,
             sample_interval_ms: 1000,
             egress_counts: vec![100],
             scenario_filter: vec!["egress-growth-source-srt".to_string()],
         },
+        Some(peer_config),
     );
     let meta = ResourceScenarioMeta {
         scenario: "egress-growth-source-srt",
@@ -225,8 +225,11 @@ async fn peer_poll_latency_cannot_inflate_the_common_window() {
         system
     };
 
+    set_peer_expected_outputs(vec![120]);
+
     // A peer poll that takes 60 ms, then the local snapshot.
     let slow_poll = |config: PeerStateConfig| async move {
+        assert_eq!(config.expected_outputs_per_host, [120]);
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         vec![PeerReading {
             host: config.hosts[0].clone(),
@@ -257,6 +260,10 @@ async fn peer_poll_latency_cannot_inflate_the_common_window() {
         .unwrap();
     let summary_path = finish(&work_dir).unwrap().expect("summary written");
     let summary: Value = serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+    assert_eq!(
+        summary["run"]["peerStateEndpoint"],
+        json!({"hosts": ["peer-a"], "port": 9})
+    );
     let rated = summary["samples"][0]["ratedSecs"].as_f64().unwrap();
     assert!(
         rated < 0.03,

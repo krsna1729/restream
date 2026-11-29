@@ -288,10 +288,32 @@ struct PacketContractSampler {
     /// comparable inside one rung, so a change resets the history instead of
     /// differencing a new rung against the previous rung's last sample.
     previous_key: Option<(String, u64)>,
+    peer_config: Option<PeerStateConfig>,
     peer_fold: PeerFold,
     samples: Vec<Value>,
     jsonl: PathBuf,
     run: RunMetadata,
+}
+
+impl PacketContractSampler {
+    fn set_peer_expected_outputs(&mut self, expected: Vec<usize>) {
+        if let Some(config) = &mut self.peer_config {
+            config.expected_outputs_per_host = expected;
+            self.peer_fold
+                .configure(&config.hosts, &config.expected_outputs_per_host);
+        }
+    }
+
+    fn finish_recording(&mut self) -> (Vec<Value>, Value) {
+        let endpoint = self
+            .peer_config
+            .as_ref()
+            .map(|config| (config.hosts.as_slice(), config.port));
+        (
+            std::mem::take(&mut self.samples),
+            self.run.to_json(endpoint),
+        )
+    }
 }
 
 use super::config::PeerStateConfig;
@@ -308,7 +330,7 @@ fn with_sampler<T>(f: impl FnOnce(&mut PacketContractSampler) -> T) -> Option<T>
 
 /// Start recording into `work_dir` (`packet-contract-samples.jsonl` +
 /// `packet-contract.json`). Idempotent per run.
-pub(super) fn begin(work_dir: &Path, run: RunMetadata) {
+pub(super) fn begin(work_dir: &Path, run: RunMetadata, peer_config: Option<PeerStateConfig>) {
     let jsonl = samples_jsonl(work_dir);
     let _ = std::fs::remove_file(&jsonl);
     let _ = std::fs::remove_file(summary_json(work_dir));
@@ -317,6 +339,7 @@ pub(super) fn begin(work_dir: &Path, run: RunMetadata) {
         previous_at: None,
         rated_started: None,
         previous_key: None,
+        peer_config,
         peer_fold: PeerFold::default(),
         samples: Vec::new(),
         jsonl,
@@ -336,13 +359,7 @@ pub(super) fn summary_json(work_dir: &Path) -> PathBuf {
 /// expected to receive, so delivery can be checked against the workload
 /// instead of trusted. Called by the runner once the rung's outputs exist.
 pub(super) fn set_peer_expected_outputs(expected: Vec<usize>) {
-    with_sampler(|sampler| {
-        if let Some(config) = &mut sampler.run.peer_state {
-            config.expected_outputs_per_host = expected.clone();
-            let hosts = config.hosts.clone();
-            sampler.peer_fold.configure(&hosts, &expected);
-        }
-    });
+    with_sampler(|sampler| sampler.set_peer_expected_outputs(expected));
 }
 
 /// Take the pre-rated baseline: the cumulative counters and every configured
@@ -376,7 +393,7 @@ where
     P: FnOnce(PeerStateConfig) -> PFut,
     PFut: std::future::Future<Output = Vec<PeerReading>>,
 {
-    let peer_config = with_sampler(|sampler| sampler.run.peer_state.clone()).flatten();
+    let peer_config = with_sampler(|sampler| sampler.peer_config.clone()).flatten();
     let peer_readings = match &peer_config {
         Some(config) => poll(config.clone()).await,
         None => Vec::new(),
@@ -413,7 +430,7 @@ pub(super) async fn prime_at(
     meta: &ResourceScenarioMeta<'_>,
     observed_at: Instant,
 ) -> Result<(), String> {
-    let peer_config = with_sampler(|sampler| sampler.run.peer_state.clone()).flatten();
+    let peer_config = with_sampler(|sampler| sampler.peer_config.clone()).flatten();
     let peer_readings = match &peer_config {
         Some(config) => poll_peers(config.clone()).await,
         None => Vec::new(),
@@ -462,7 +479,7 @@ pub(super) async fn record_at(
     observed_at: Instant,
     restream_cpus: Option<&str>,
 ) -> Result<(), String> {
-    let peer_config = with_sampler(|sampler| sampler.run.peer_state.clone()).flatten();
+    let peer_config = with_sampler(|sampler| sampler.peer_config.clone()).flatten();
     let peer_readings = match &peer_config {
         Some(config) => poll_peers(config.clone()).await,
         None => Vec::new(),
@@ -1011,9 +1028,7 @@ fn insert_capacity_flow(
 /// Per-rung aggregation lives in `packet_contract_summary.rs`; this function
 /// owns the artifact plumbing (grouping, path, `unavailable`).
 pub(super) fn finish(work_dir: &Path) -> Result<Option<PathBuf>, String> {
-    let Some((samples, run)) =
-        with_sampler(|sampler| (std::mem::take(&mut sampler.samples), sampler.run.to_json()))
-    else {
+    let Some((samples, run)) = with_sampler(PacketContractSampler::finish_recording) else {
         return Ok(None);
     };
     if samples.is_empty() {

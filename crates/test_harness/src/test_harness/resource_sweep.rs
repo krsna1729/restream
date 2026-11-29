@@ -151,7 +151,11 @@ pub(crate) async fn resource_sweep() -> Result<Value, String> {
     let _ = std::fs::remove_file(&env.summary_csv);
     let _ = std::fs::remove_file(&env.summary_json);
     let _ = std::fs::remove_file(&env.samples_jsonl);
-    packet_contract::begin(&env.work_dir, packet_contract::RunMetadata::from_env(&env));
+    packet_contract::begin(
+        &env.work_dir,
+        packet_contract::RunMetadata::from_env(&env),
+        env.peer_state_config(),
+    );
 
     let mut stack = if env.lifecycle == ResourceSweepLifecycle::Isolated {
         None

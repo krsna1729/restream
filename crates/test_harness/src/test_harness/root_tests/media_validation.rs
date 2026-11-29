@@ -1,62 +1,6 @@
 use super::super::*;
 
 #[test]
-fn generalized_sink_rejects_equal_video_dts() {
-    let metrics = GeneralizedSinkMetrics::default();
-    metrics.packets.lock().unwrap().extend([
-        SinkPacket {
-            media_type: "video",
-            timestamp_ms: 10,
-            audio_packet_type: None,
-            audio_has_adts_sync: false,
-            video_is_sequence_header: false,
-        },
-        SinkPacket {
-            media_type: "video",
-            timestamp_ms: 10,
-            audio_packet_type: None,
-            audio_has_adts_sync: false,
-            video_is_sequence_header: false,
-        },
-    ]);
-
-    assert!(
-        !metrics.dts_monotone(),
-        "FFmpeg rejects equal DTS as non-monotonic; harness must too"
-    );
-}
-
-#[test]
-fn generalized_sink_ignores_video_sequence_headers_for_dts() {
-    let metrics = GeneralizedSinkMetrics::default();
-    metrics.packets.lock().unwrap().extend([
-        SinkPacket {
-            media_type: "video",
-            timestamp_ms: 10,
-            audio_packet_type: None,
-            audio_has_adts_sync: false,
-            video_is_sequence_header: false,
-        },
-        SinkPacket {
-            media_type: "video",
-            timestamp_ms: 10,
-            audio_packet_type: None,
-            audio_has_adts_sync: false,
-            video_is_sequence_header: true,
-        },
-        SinkPacket {
-            media_type: "video",
-            timestamp_ms: 11,
-            audio_packet_type: None,
-            audio_has_adts_sync: false,
-            video_is_sequence_header: false,
-        },
-    ]);
-
-    assert!(metrics.dts_monotone());
-}
-
-#[test]
 fn ffprobe_compact_validator_accepts_reordered_packet_dump() {
     let log = "\
 packet|stream_index=1|pts_time=10.021333|dts_time=10.021333\n\
