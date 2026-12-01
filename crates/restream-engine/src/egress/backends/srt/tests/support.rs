@@ -199,6 +199,7 @@ pub(super) struct SinkStats {
     pub(super) sources: Mutex<HashSet<SocketAddr>>,
     /// Leading byte of the first payload received (tests tag units by it).
     pub(super) first_payload_tag: std::sync::OnceLock<u8>,
+    pub(super) last_payload_tag: std::sync::atomic::AtomicU8,
 }
 
 /// A real SRT listener: a Compio `Owner` on its own thread accepting direct
@@ -268,6 +269,7 @@ impl SinkPeer {
                                         payload.chunks().find_map(|chunk| chunk.first())
                                     {
                                         let _ = thread_stats.first_payload_tag.set(tag);
+                                        thread_stats.last_payload_tag.store(tag, Ordering::Release);
                                     }
                                     thread_stats
                                         .payload_bytes
