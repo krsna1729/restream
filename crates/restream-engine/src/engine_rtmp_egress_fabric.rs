@@ -267,7 +267,7 @@ impl MediaEngine {
         runtime: &mut EgressFabricRuntime,
         (startup_source, (feed, rtmps_client_config)): (
             SharedRtmpPublishStartupSource,
-            (RingFeed, Arc<tokio_rustls::rustls::ClientConfig>),
+            (RingFeed, Arc<rustls::ClientConfig>),
         ),
         reason: crate::egress::runtime::ResizeReason,
     ) {

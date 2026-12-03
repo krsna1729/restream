@@ -200,7 +200,7 @@ export function parseSrtFields(
       port: "6000",
       streamId: `publish:${token}`,
       passphrase: "",
-      pbkeylen: "16",
+      pbkeylen: "32",
       extraQuery: "",
     };
   }
@@ -220,7 +220,7 @@ export function parseSrtFields(
     port: isSrt ? parsed.port || "6000" : "6000",
     streamId,
     passphrase: isSrt ? parsed.searchParams.get("passphrase") || "" : "",
-    pbkeylen: isSrt ? parsed.searchParams.get("pbkeylen") || "16" : "16",
+    pbkeylen: isSrt ? parsed.searchParams.get("pbkeylen") || "32" : "32",
     extraQuery: isSrt ? extraEntries.join("&") : "",
   };
 }
@@ -247,7 +247,7 @@ export function buildSrtUrl(fields: SrtFields): string {
   const passphrase = fields.passphrase.trim();
   if (passphrase) {
     values.push(["passphrase", passphrase]);
-    values.push(["pbkeylen", fields.pbkeylen === "24" || fields.pbkeylen === "32" ? fields.pbkeylen : "16"]);
+    values.push(["pbkeylen", fields.pbkeylen === "16" || fields.pbkeylen === "24" ? fields.pbkeylen : "32"]);
   }
   // Field values are decoded text (`parseSrtFields`): encode `#`, `&`, `=`,
   // `%` and spaces, keep `:`, `,` and `/` readable.

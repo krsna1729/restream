@@ -1,18 +1,14 @@
-//! TLS 1.3 (rustls, ring) configurations for the MoQ QUIC endpoints.
+//! TLS 1.3 (rustls with AWS-LC) configurations for the MoQ QUIC endpoints.
 
 use std::sync::Arc;
 
 use compio::quic::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use compio::quic::{ClientConfig, ServerConfig, TransportConfig, VarInt};
-use tokio_rustls::rustls::client::danger::{
-    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-};
-use tokio_rustls::rustls::crypto::{self, CryptoProvider};
-use tokio_rustls::rustls::pki_types::pem::PemObject;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use tokio_rustls::rustls::{
-    self, DigitallySignedStruct, RootCertStore, SignatureScheme, version::TLS13,
-};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{self, CryptoProvider, aws_lc_rs};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme, version::TLS13};
 
 pub const MAX_INCOMING_UNI_STREAMS: u32 = 64;
 /// Bytes one connection's peer may have sent that the listener has not read
@@ -24,7 +20,7 @@ pub const MAX_INCOMING_UNI_STREAMS: u32 = 64;
 pub const MAX_UNREAD_BYTES_PER_CONNECTION: u32 = 4 << 20;
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(crypto::ring::default_provider())
+    Arc::new(aws_lc_rs::default_provider())
 }
 
 #[allow(clippy::disallowed_methods)]

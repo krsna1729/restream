@@ -126,6 +126,11 @@ test("editor output-url helpers resolve presets, protocols, and SRT fields", asy
       extraQuery: "latency=200",
     },
   );
+  const encrypted = outputUrl.parseSrtFields("srt://host:6000?passphrase=long-secret");
+  assert.equal(
+    outputUrl.buildSrtUrl(encrypted),
+    "srt://host:6000?passphrase=long-secret&pbkeylen=32",
+  );
   assert.equal(
     outputUrl.buildDefaultCustomOutputUrl(
       "rtmp",

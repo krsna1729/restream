@@ -144,7 +144,7 @@ fn start_output(port: u16) -> Output {
 
 fn start_output_with(
     url: String,
-    client_config: Arc<tokio_rustls::rustls::ClientConfig>,
+    client_config: Arc<rustls::ClientConfig>,
     first_segment: Bytes,
 ) -> Output {
     let store = Arc::new(HlsStore::new());
@@ -602,8 +602,8 @@ fn the_shard_timer_follows_the_earliest_live_deadline() {
 /// using a fresh self-signed certificate for 127.0.0.1. Returns the origin
 /// and a client config that trusts only that certificate (through the
 /// production extra-roots path).
-fn tls_origin() -> (Origin, Arc<tokio_rustls::rustls::ClientConfig>) {
-    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+fn tls_origin() -> (Origin, Arc<rustls::ClientConfig>) {
+    use rustls::pki_types::PrivatePkcs8KeyDer;
     let cert_key = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
     let pem = std::env::temp_dir().join(format!(
         "restream-hls-tls-origin-{}.pem",
@@ -615,14 +615,14 @@ fn tls_origin() -> (Origin, Arc<tokio_rustls::rustls::ClientConfig>) {
     )
     .unwrap();
     let server_config = Arc::new(
-        tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(
-            vec![CertificateDer::from(cert_key.cert.der().to_vec())],
+            vec![cert_key.cert.der().clone()],
             PrivatePkcs8KeyDer::from(cert_key.signing_key.serialize_der()).into(),
         )
         .unwrap(),
@@ -636,8 +636,8 @@ fn tls_origin() -> (Origin, Arc<tokio_rustls::rustls::ClientConfig>) {
             let Ok(stream) = stream else { return };
             let (seen, server_config) = (seen_for_accept.clone(), server_config.clone());
             std::thread::spawn(move || {
-                let tls = tokio_rustls::rustls::ServerConnection::new(server_config).unwrap();
-                let stream = tokio_rustls::rustls::StreamOwned::new(tls, stream);
+                let tls = rustls::ServerConnection::new(server_config).unwrap();
+                let stream = rustls::StreamOwned::new(tls, stream);
                 serve(stream, connection, &seen, &|_, _| (200, false));
             });
         }
@@ -651,7 +651,7 @@ fn tls_origin() -> (Origin, Arc<tokio_rustls::rustls::ClientConfig>) {
 /// origin never receives the end of the body.
 #[test]
 fn an_https_segment_larger_than_the_staging_bound_arrives_whole() {
-    use tokio_rustls::rustls::{CipherSuite, ProtocolVersion};
+    use rustls::{CipherSuite, ProtocolVersion};
     // The client offers only suites kTLS supports (see `crypto_provider`).
     if ![
         CipherSuite::TLS13_AES_128_GCM_SHA256,

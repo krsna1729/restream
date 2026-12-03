@@ -100,7 +100,7 @@ function General({ config, save }: { config: ConfigData; save: Saver }) {
 function SrtIngest(props: { current: SrtGlobalIngestConfig | undefined; save: Saver }) {
   const [mode, setMode] = useState(props.current?.mode ?? "plaintext");
   const [passphrase, setPassphrase] = useState(props.current?.passphrase ?? "");
-  const [pbkeylen, setPbkeylen] = useState(props.current?.pbkeylen ?? 16);
+  const [pbkeylen, setPbkeylen] = useState(props.current?.pbkeylen ?? 32);
   const [latencyMs, setLatencyMs] = useState(props.current?.latencyMs ?? 250);
   const encrypted = mode === "encrypted";
   return (

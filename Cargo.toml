@@ -35,6 +35,10 @@ exclude = ["vendor/rml_rtmp"]
 [workspace.package]
 version = "0.1.0"
 
+[workspace.dependencies]
+rustls = { version = "0.23", default-features = false, features = ["logging", "prefer-post-quantum", "std", "tls12"] }
+rcgen = { version = "0.14.8", default-features = false, features = ["aws_lc_rs", "pem"] }
+
 # `cargo xtask reportcard`: per-function cyclomatic complexity of the product
 # sources, measured by rust-code-analysis-cli. Recorded offenders live in
 # `crates/xtask/reportcard-baseline.json`, a ratchet that only shrinks.

@@ -890,6 +890,7 @@ test("settings: save a name and a profile, refuse a short passphrase, forget a f
 
     const srt = page.getByRole("region", { name: "SRT ingest" });
     await srt.getByLabel("Encryption").selectOption("encrypted");
+    await expect(srt.getByLabel("Key length")).toHaveValue("32");
     await srt.getByLabel(/Passphrase/).fill("short");
     await expect(srt.getByRole("button", { name: "Save" })).toBeDisabled();
     await expect(srt).toContainText("10 to 79 bytes");
