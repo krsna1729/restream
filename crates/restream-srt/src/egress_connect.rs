@@ -14,6 +14,7 @@ use std::time::Duration;
 // its ingest-policy limits and must not depend on this protocol adapter.
 pub const SRT_LATENCY_MS_FLOOR: i32 = 20;
 pub const SRT_LATENCY_MS_CEILING: i32 = 8_000;
+use srt_proto::crypto::{CipherMode, KeyLength};
 use srt_proto::handshake::GroupType;
 use srt_transport::{
     BondedCallerConfig, CallerConfig, EncryptionConfig, GroupConfig, SessionConfig,
@@ -40,7 +41,8 @@ pub struct SrtFabricEgressConnectSpec {
     peer_hosts: Vec<String>,
     stream_id: String,
     passphrase: Option<String>,
-    key_length: Option<srt_proto::crypto::KeyLength>,
+    key_length: Option<KeyLength>,
+    legacy_ctr: bool,
     /// The last usable `latency=` (TSBPD delay proposed in the handshake);
     /// `None` keeps the transport default.
     latency: Option<Duration>,
@@ -63,6 +65,7 @@ impl SrtFabricEgressConnectSpec {
         let mut stream_id = String::new();
         let mut passphrase = None;
         let mut key_length = None;
+        let mut legacy_ctr = false;
         let mut latency = None;
         let mut ignored_latency = None;
         let mut bond_type = GroupType::Backup;
@@ -72,11 +75,9 @@ impl SrtFabricEgressConnectSpec {
                 "streamid" => stream_id = percent_decode(value),
                 "passphrase" => passphrase = Some(percent_decode(value)),
                 "pbkeylen" => {
-                    key_length = value
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(srt_proto::crypto::KeyLength::from_len)
+                    key_length = value.parse::<usize>().ok().and_then(KeyLength::from_len)
                 }
+                "cryptomode" => legacy_ctr = value.eq_ignore_ascii_case("ctr"),
                 "latency" => match parse_latency(value) {
                     Ok(delay) => latency = Some(delay),
                     Err(_) => {
@@ -97,6 +98,7 @@ impl SrtFabricEgressConnectSpec {
             stream_id,
             passphrase,
             key_length,
+            legacy_ctr,
             latency,
             ignored_latency,
             bond_type,
@@ -129,9 +131,12 @@ impl SrtFabricEgressConnectSpec {
             let _ = session.set_latency(latency);
         }
         if let Some(passphrase) = self.passphrase.as_deref() {
-            let mut encryption = EncryptionConfig::new(passphrase);
-            if let Some(key_length) = self.key_length {
-                encryption = encryption.key_length(key_length);
+            let key_length = self.key_length.unwrap_or(KeyLength::Aes256);
+            let mut encryption = EncryptionConfig::new(passphrase).key_length(key_length);
+            // An explicit shorter key or `cryptomode=ctr` is a request for the
+            // legacy CTR cipher; only the default AES-256 key selects GCM.
+            if key_length != KeyLength::Aes256 || self.legacy_ctr {
+                encryption = encryption.cipher_mode(CipherMode::Ctr);
             }
             session.set_encryption(Some(encryption));
         }
@@ -280,6 +285,25 @@ mod tests {
         assert_eq!(spec.peer_hosts(), ["a.example:9000", "b.example:9001"]);
         assert_eq!(spec.stream_id(), "live/key");
         assert_eq!(spec.bond_type(), GroupType::Broadcast);
+    }
+
+    #[test]
+    fn encrypted_outputs_default_to_aes256_gcm_and_keep_explicit_legacy_options() {
+        let peer = addr("127.0.0.1:9000");
+        for (query, expected) in [
+            ("", (KeyLength::Aes256, CipherMode::Gcm)),
+            ("&pbkeylen=16", (KeyLength::Aes128, CipherMode::Ctr)),
+            ("&pbkeylen=24", (KeyLength::Aes192, CipherMode::Ctr)),
+            ("&cryptomode=ctr", (KeyLength::Aes256, CipherMode::Ctr)),
+        ] {
+            let url = format!("srt://{peer}?passphrase=example-shared-secret{query}");
+            let spec = SrtFabricEgressConnectSpec::from_url(&url, TIMEOUT);
+            let SrtConnectKind::Direct(config) = spec.connect_request(&[peer]).unwrap().kind else {
+                panic!("expected direct caller");
+            };
+            let options = config.session.connection_options();
+            assert_eq!((options.key_length, options.cipher_mode), expected);
+        }
     }
 
     #[test]

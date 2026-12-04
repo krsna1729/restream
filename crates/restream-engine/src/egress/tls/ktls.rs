@@ -10,9 +10,7 @@ use std::io;
 use std::os::fd::RawFd;
 use std::sync::{LazyLock, Mutex};
 
-use tokio_rustls::rustls::{
-    CipherSuite, ConnectionTrafficSecrets, ExtractedSecrets, ProtocolVersion,
-};
+use rustls::{CipherSuite, ConnectionTrafficSecrets, ExtractedSecrets, ProtocolVersion};
 
 const SOL_TLS: libc::c_int = 0x11a;
 const TLS_TX: libc::c_int = 1;

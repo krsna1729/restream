@@ -86,7 +86,7 @@ The default layout lives under `.restream/`: `data/` holds only SQLite state,
 | `RESTREAM_PUSH_SUBJECT` | `mailto:restream@localhost` | `mailto:` or `https:` URL | The contact in Web Push VAPID tokens; push services may use it to reach the operator. Anything else falls back to the default |
 | `RESTREAM_RTMPS_EXTRA_TRUST_ROOTS_PEM` | unset | PEM file path | Extra CA certificates added to public WebPKI roots for RTMPS and HTTPS HLS PUT outputs |
 | `RESTREAM_SRT_PASSPHRASE` | unset (plaintext) | String | SRT encryption passphrase |
-| `RESTREAM_SRT_PBKEYLEN` | `16` | Key length in bytes | SRT key length used with the passphrase |
+| `RESTREAM_SRT_PBKEYLEN` | `32` | Key length in bytes | SRT key length used with the passphrase |
 
 Each SRT source (an IPv4 address, or an IPv6 /64) derives at most 8 keys per
 second. Many encrypted encoders behind one NAT address therefore reconnect a
@@ -556,7 +556,10 @@ The transport owns protocol state and UDP sockets.
 - Restream offers this as the listener's peer latency. A caller can propose
   more, so the negotiated delay can be larger.
 - Ingest encryption comes from the global or per-pipeline API policy, never
-  from StreamID text. Plaintext is the default; key lengths are 16, 24 or 32.
+  from StreamID text. Plaintext is the default. The configured key length
+  defaults to 32 bytes; 16 and 24 remain valid. On ingress, the caller
+  proposes the wire cipher and key length. Configure the encoder to use
+  AES-256-GCM for the stronger suite.
 - Socket buffers: `RESTREAM_SRT_UDP_BUF_BYTES` (see
   [SRT ingest and egress](#srt-ingest-and-egress)). Linux may clamp it to
   `net.core.rmem_max` / `wmem_max`.
@@ -571,10 +574,20 @@ Unrecognized parameters are ignored; in particular, `sndbuf`, `rcvbuf`,
 |---|---|
 | `streamid` | Stream ID presented to the destination; percent-decoded |
 | `passphrase` | AES passphrase for an encrypted link; percent-decoded |
-| `pbkeylen` | AES key length in bytes (`16`, `24`, or `32`) |
+| `pbkeylen` | AES key length in bytes (`16`, `24`, or `32`; default `32`). A 16- or 24-byte key uses CTR. |
+| `cryptomode` | Encrypted 32-byte-key outputs default to GCM. Set `cryptomode=ctr` for a legacy peer that does not support GCM. |
 | `latency` | TSBPD delay proposed in the handshake, in milliseconds (`20`–`8000`, as libsrt's URI option; FFmpeg's microsecond value is rejected). The API refuses an output whose `latency` is outside the range or not an integer; an unusable value stored earlier is ignored with a warning when the leaf starts. Default: the transport's 120 ms; the peer can negotiate a larger delay |
 | `bond` | Comma-separated additional peer addresses |
 | `type` | Bond mode: `backup` (default) or `broadcast` |
+
+AES-GCM requires a peer that supports GCM and advertises SRT 1.5.4 or later.
+Some libsrt builds, including libsrt 1.5.7 builds without
+`ENABLE_AEAD_API_PREVIEW`, do not support GCM. For an existing output that
+needs AES-128-CTR, set `pbkeylen=16`; for AES-256-CTR, add `cryptomode=ctr`.
+For encrypted links, generate at least 24 random bytes (192 bits) per shared
+passphrase; `openssl rand -hex 24` generates 48 characters within the SRT limit.
+Do not reuse the passphrase across unrelated links. SRT's fixed PBKDF2 iteration
+count does not protect a human-chosen passphrase against offline guessing.
 
 The URL authority is the primary peer. `backup` prefers it and keeps the
 other legs as standbys; `broadcast` sends on every healthy leg. All legs must

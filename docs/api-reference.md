@@ -256,7 +256,7 @@ Rate limits: `GET` returns
   "transcodeProfiles": {},
   "ingestSecurity": { "failureLimit": 10, "failureWindowMs": 60000, "banMs": 600000, "trackedIpLimit": 10000 },
   "recordingSettings": { "retainSourceTs": false },
-  "srtIngest": { "mode": "plaintext", "pbkeylen": 16, "latencyMs": 250 },
+  "srtIngest": { "mode": "plaintext", "pbkeylen": 32, "latencyMs": 250 },
   "pipelines": [],
   "outputs": [],
   "jobs": []
@@ -277,7 +277,7 @@ ignored. The response is the refreshed settings (the six fields above).
 | `serverName` | Not blank |
 | `ingestSecurity.*` | Each of `failureLimit`, `failureWindowMs`, `banMs`, `trackedIpLimit` ≥ 1 |
 | `srtIngest.mode` | `plaintext` or `encrypted`; `encrypted` needs a 10–79 byte `passphrase` |
-| `srtIngest.pbkeylen` | 16, 24 or 32 (default 16) |
+| `srtIngest.pbkeylen` | 16, 24 or 32 (default 32) |
 | `srtIngest.latencyMs` | 20–8000 (default 250) |
 | `transcodeProfiles.*.preset` | `ultrafast` … `placebo` (the ten x264 presets) |
 | `transcodeProfiles.*.tune` | Empty or `film`, `animation`, `grain`, `stillimage`, `psnr`, `ssim`, `fastdecode`, `zerolatency` |

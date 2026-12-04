@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use tokio_rustls::rustls::ClientConfig;
+use rustls::ClientConfig;
 
 use crate::config::{DEFAULT_EGRESS_DRAIN_TIMEOUT, DEFAULT_EGRESS_LEAF_CAPACITY};
 use crate::egress::backend::{CloseReason, EngineProgress, ProtocolEngine, Readiness};

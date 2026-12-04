@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_SRT_PBKEYLEN: i32 = 16;
+pub const DEFAULT_SRT_PBKEYLEN: i32 = 32;
 
 /// Default SRT ingest latency in milliseconds. Kept in the domain layer so
 /// configuration defaults do not depend on the media transport module.

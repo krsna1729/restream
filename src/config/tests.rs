@@ -259,7 +259,7 @@ fn effective_summary_covers_runtime_knobs_without_secret_values() {
     );
     assert_eq!(summary["buffers"]["ringCapacity"], 1024);
     assert_eq!(summary["srt"]["passphraseConfigured"], true);
-    assert_eq!(summary["srt"]["pbkeylen"], 16);
+    assert_eq!(summary["srt"]["pbkeylen"], 32);
     assert!(!summary.to_string().contains("super-secret"));
     assert!(!summary.to_string().contains("admin-secret"));
 }

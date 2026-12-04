@@ -9,11 +9,12 @@ use std::net::Shutdown;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::Arc;
 
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, ProtocolVersion, StreamOwned};
+
 use super::{CompioTcpStream, TxPart};
 use crate::egress::backend::Interest;
 use crate::egress::tls::{TlsCounters, TlsEvent, ktls, supports_cipher_suite};
-use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, ClientConnection, ProtocolVersion, StreamOwned};
 
 enum ConnectionState {
     Plain(CompioTcpStream),

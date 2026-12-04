@@ -1,9 +1,12 @@
-//! Rustls client configuration for TLS egress (RTMPS today; any TLS
-//! destination the fabric adds). Only AES-GCM suites are offered, because
-//! those are the suites the kernel can take over (`super::ktls`).
+//! Rustls client configuration shared by RTMPS and HTTPS HLS transports.
+//! Only AES-GCM suites are offered, because those are the suites the kernel
+//! can take over (`super::ktls`).
 use std::sync::Arc;
-use tokio_rustls::rustls::pki_types::pem::PemObject;
-use tokio_rustls::rustls::{CipherSuite, ClientConfig, ProtocolVersion, RootCertStore};
+
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
+use rustls::{CipherSuite, ClientConfig, ProtocolVersion, RootCertStore};
 
 pub(crate) fn supports_cipher_suite(version: ProtocolVersion, suite: CipherSuite) -> bool {
     matches!(
@@ -21,8 +24,8 @@ pub(crate) fn supports_cipher_suite(version: ProtocolVersion, suite: CipherSuite
     )
 }
 
-fn crypto_provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
-    let mut provider = tokio_rustls::rustls::crypto::ring::default_provider();
+fn crypto_provider() -> Arc<CryptoProvider> {
+    let mut provider = aws_lc_rs::default_provider();
     provider.cipher_suites.retain(|suite| {
         supports_cipher_suite(ProtocolVersion::TLSv1_2, suite.suite())
             || supports_cipher_suite(ProtocolVersion::TLSv1_3, suite.suite())
@@ -70,10 +73,8 @@ pub(crate) fn rustls_client_config_with_extra_roots(
     Ok(client_config_with_roots(roots))
 }
 
-fn extra_trust_roots_from_pem_file(
-    path: &str,
-) -> Result<Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>, String> {
-    let certs: Vec<_> = tokio_rustls::rustls::pki_types::CertificateDer::pem_file_iter(path)
+fn extra_trust_roots_from_pem_file(path: &str) -> Result<Vec<CertificateDer<'static>>, String> {
+    let certs: Vec<_> = CertificateDer::pem_file_iter(path)
         .map_err(|error| format!("failed to read egress TLS extra trust roots {path}: {error}"))?
         .collect::<Result<_, _>>()
         .map_err(|error| format!("failed to parse egress TLS extra trust roots {path}: {error}"))?;
@@ -140,27 +141,24 @@ mod tests {
     }
 
     #[test]
-    fn rtmps_client_provider_only_advertises_supported_aes_gcm_suites() {
-        let provider = crypto_provider();
-        assert!(
-            provider.cipher_suites.iter().all(|suite| {
-                supports_cipher_suite(ProtocolVersion::TLSv1_2, suite.suite())
-                    || supports_cipher_suite(ProtocolVersion::TLSv1_3, suite.suite())
-            }),
-            "RTMPS offered a suite with no kTLS handling"
-        );
-        assert!(
-            provider
-                .cipher_suites
-                .iter()
-                .any(|suite| { suite.suite() == CipherSuite::TLS13_AES_128_GCM_SHA256 })
-        );
-        assert!(
-            !provider
-                .cipher_suites
-                .iter()
-                .any(|suite| { suite.suite() == CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 })
-        );
+    fn egress_tls_client_offers_all_and_only_ktls_aes_gcm_suites() {
+        let expected = [
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+            CipherSuite::TLS13_AES_256_GCM_SHA384,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        ];
+        let config = rustls_client_config();
+        let suites = &config.crypto_provider().cipher_suites;
+        assert_eq!(suites.len(), expected.len());
+        for suite in expected {
+            assert!(
+                suites.iter().any(|offered| offered.suite() == suite),
+                "missing {suite:?}"
+            );
+        }
     }
 
     #[test]

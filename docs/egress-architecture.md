@@ -478,9 +478,11 @@ that cannot safely be taken by another thread.
   transmit worker per connection use one-shot Compio operations and send
   generation-tagged completions. Read and write flags are ORed before the
   next visit.
-- RTMPS uses Rustls for the handshake, then requires kTLS. An unsupported
-  suite or missing kTLS fails the output; there is no userspace fallback. TLS
-  1.3 session tickets are discarded, so session resumption is not used. A TLS
+- RTMPS uses Rustls with AWS-LC for the handshake, then requires kTLS. TLS
+  1.3 prefers hybrid `X25519MLKEM768` key exchange, while the TLS 1.2/1.3
+  AES-GCM cipher suites and kTLS handoff stay the same. An unsupported suite
+  or missing kTLS fails the output; there is no userspace fallback. TLS 1.3
+  session tickets are discarded, so session resumption is not used. A TLS
   1.3 KeyUpdate fails the output.
 - Raw-to-FLV payload conversion is memoized per shard
   (`SharedRtmpPayloadCache`), so outputs on one shard share converted

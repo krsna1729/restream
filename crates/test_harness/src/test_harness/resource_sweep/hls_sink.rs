@@ -71,16 +71,16 @@ struct TlsListener {
 
 impl TlsListener {
     fn new(tcp: TcpListener, cancel: CancellationToken) -> Result<Self, String> {
-        use tokio_rustls::rustls::pki_types::pem::PemObject;
-        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         let (cert, key) = restream_engine::test_fixtures::rtmps_harness_cert_fixture()?;
         let certs = CertificateDer::pem_file_iter(&cert)
             .and_then(Iterator::collect::<Result<Vec<_>, _>>)
             .map_err(|error| format!("HLS sink certificate {}: {error}", cert.display()))?;
         let key = PrivateKeyDer::from_pem_file(&key)
             .map_err(|error| format!("HLS sink key {}: {error}", key.display()))?;
-        let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .map_err(|error| format!("HLS sink TLS config: {error}"))?

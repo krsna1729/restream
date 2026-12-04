@@ -123,25 +123,21 @@ fn tls_connection_raw_fd_matches_the_underlying_socket() {
 // trust store; this verifier only exists in this test module).
 // ---------------------------------------------------------------------------
 
-use tokio_rustls::rustls::client::danger::{
-    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-};
-use tokio_rustls::rustls::crypto::CryptoProvider;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, UnixTime};
-use tokio_rustls::rustls::{DigitallySignedStruct, ServerConfig, SignatureScheme};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{self, CryptoProvider, aws_lc_rs};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, UnixTime};
+use rustls::{CipherSuite, DigitallySignedStruct, ServerConfig, ServerConnection, SignatureScheme};
 
 fn test_server_config(
     cert: CertificateDer<'static>,
     key: PrivatePkcs8KeyDer<'static>,
 ) -> ServerConfig {
-    ServerConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("ring provider supports the safe protocol versions")
-    .with_no_client_auth()
-    .with_single_cert(vec![cert], key.into())
-    .expect("test certificate and key match")
+    ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("the AWS-LC provider supports the safe protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key.into())
+        .expect("test certificate and key match")
 }
 
 #[derive(Debug)]
@@ -155,7 +151,7 @@ impl ServerCertVerifier for AcceptAnyServerCert {
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         _now: UnixTime,
-    ) -> Result<ServerCertVerified, tokio_rustls::rustls::Error> {
+    ) -> Result<ServerCertVerified, rustls::Error> {
         Ok(ServerCertVerified::assertion())
     }
 
@@ -164,8 +160,8 @@ impl ServerCertVerifier for AcceptAnyServerCert {
         message: &[u8],
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
-        tokio_rustls::rustls::crypto::verify_tls12_signature(
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        crypto::verify_tls12_signature(
             message,
             cert,
             dss,
@@ -178,8 +174,8 @@ impl ServerCertVerifier for AcceptAnyServerCert {
         message: &[u8],
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
-        tokio_rustls::rustls::crypto::verify_tls13_signature(
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        crypto::verify_tls13_signature(
             message,
             cert,
             dss,
@@ -194,14 +190,14 @@ impl ServerCertVerifier for AcceptAnyServerCert {
 
 #[allow(clippy::disallowed_methods)]
 fn test_client_config_tls12() -> Arc<ClientConfig> {
-    let mut provider = tokio_rustls::rustls::crypto::ring::default_provider();
-    provider.cipher_suites.retain(|suite| {
-        suite.suite() == tokio_rustls::rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-    });
+    let mut provider = aws_lc_rs::default_provider();
+    provider
+        .cipher_suites
+        .retain(|suite| suite.suite() == CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
     let provider = Arc::new(provider);
     Arc::new(
         ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS12])
+            .with_protocol_versions(&[&rustls::version::TLS12])
             .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider)))
@@ -211,14 +207,14 @@ fn test_client_config_tls12() -> Arc<ClientConfig> {
 
 #[allow(clippy::disallowed_methods)]
 fn test_client_config_tls13_chacha() -> Arc<ClientConfig> {
-    let mut provider = tokio_rustls::rustls::crypto::ring::default_provider();
-    provider.cipher_suites.retain(|suite| {
-        suite.suite() == tokio_rustls::rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
-    });
+    let mut provider = aws_lc_rs::default_provider();
+    provider
+        .cipher_suites
+        .retain(|suite| suite.suite() == CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
     let provider = Arc::new(provider);
     Arc::new(
         ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider)))
@@ -228,14 +224,14 @@ fn test_client_config_tls13_chacha() -> Arc<ClientConfig> {
 
 #[allow(clippy::disallowed_methods)]
 fn test_client_config_tls13_aes256_gcm() -> Arc<ClientConfig> {
-    let mut provider = tokio_rustls::rustls::crypto::ring::default_provider();
-    provider.cipher_suites.retain(|suite| {
-        suite.suite() == tokio_rustls::rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
-    });
+    let mut provider = aws_lc_rs::default_provider();
+    provider
+        .cipher_suites
+        .retain(|suite| suite.suite() == CipherSuite::TLS13_AES_256_GCM_SHA384);
     let provider = Arc::new(provider);
     Arc::new(
         ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider)))
@@ -303,8 +299,8 @@ fn assert_ktls_application_data_round_trip(config: Arc<ClientConfig>) {
 #[test]
 fn tls12_connection_hands_off_and_exchanges_application_data() {
     if !super::ktls::supports(
-        tokio_rustls::rustls::ProtocolVersion::TLSv1_2,
-        tokio_rustls::rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        ProtocolVersion::TLSv1_2,
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
     ) {
         return;
     }
@@ -314,8 +310,8 @@ fn tls12_connection_hands_off_and_exchanges_application_data() {
 #[test]
 fn tls13_aes256_connection_hands_off_and_exchanges_application_data() {
     if !super::ktls::supports(
-        tokio_rustls::rustls::ProtocolVersion::TLSv1_3,
-        tokio_rustls::rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+        ProtocolVersion::TLSv1_3,
+        CipherSuite::TLS13_AES_256_GCM_SHA384,
     ) {
         return;
     }
@@ -390,7 +386,7 @@ fn ktls_read_yields_after_a_bounded_number_of_ticket_records() {
     let (stream, _server) = connected_pair();
     let mut connection = KtlsConnection {
         stream: CompioTcpStream::from_std(stream),
-        version: tokio_rustls::rustls::ProtocolVersion::TLSv1_3,
+        version: ProtocolVersion::TLSv1_3,
         early_plaintext: Vec::new(),
         handshake_buffer: Vec::new(),
         pending_alert_level: None,
@@ -490,7 +486,7 @@ proptest::proptest! {
         let (stream, _server) = connected_pair();
         let mut connection = KtlsConnection {
             stream: CompioTcpStream::from_std(stream),
-            version: tokio_rustls::rustls::ProtocolVersion::TLSv1_3,
+            version: ProtocolVersion::TLSv1_3,
             early_plaintext: Vec::new(),
             handshake_buffer: Vec::new(),
             pending_alert_level: None,
@@ -525,8 +521,8 @@ fn run_tls_server_peer(
     key: PrivatePkcs8KeyDer<'static>,
 ) -> std::io::Result<()> {
     let server_config = test_server_config(cert, key);
-    let mut conn = tokio_rustls::rustls::ServerConnection::new(Arc::new(server_config)).unwrap();
-    let mut tls = tokio_rustls::rustls::Stream::new(&mut conn, &mut stream);
+    let mut conn = ServerConnection::new(Arc::new(server_config)).unwrap();
+    let mut tls = rustls::Stream::new(&mut conn, &mut stream);
     let mut buf = [0u8; 5];
     tls.read_exact(&mut buf)?;
     assert_eq!(&buf, b"hello");
@@ -542,7 +538,7 @@ fn run_tls_handshake_only(
     key: PrivatePkcs8KeyDer<'static>,
 ) {
     let server_config = test_server_config(cert, key);
-    let mut conn = tokio_rustls::rustls::ServerConnection::new(Arc::new(server_config)).unwrap();
+    let mut conn = ServerConnection::new(Arc::new(server_config)).unwrap();
     while conn.is_handshaking() {
         conn.complete_io(&mut stream).unwrap();
     }
@@ -599,10 +595,7 @@ fn unsupported_tls_suite_fails_without_userspace_fallback() {
 
 /// Move the client's staged bytes to an in-memory TLS server and the
 /// server's answer back into the client's receive buffer.
-fn exchange_with(
-    client: &TlsTcpConnection,
-    server: &mut tokio_rustls::rustls::ServerConnection,
-) -> Vec<u8> {
+fn exchange_with(client: &TlsTcpConnection, server: &mut ServerConnection) -> Vec<u8> {
     let sent = client.tcp_stream().take_staged_for_test();
     let mut input = &sent[..];
     while !input.is_empty() {
@@ -622,15 +615,10 @@ fn exchange_with(
 /// tickets (returned) are in hand. `None` without kTLS for the suite.
 fn client_awaiting_handoff(
     runtime: &compio::runtime::Runtime,
-) -> Option<(
-    TlsTcpConnection,
-    Vec<u8>,
-    tokio_rustls::rustls::ServerConnection,
-    TcpStream,
-)> {
+) -> Option<(TlsTcpConnection, Vec<u8>, ServerConnection, TcpStream)> {
     if !super::ktls::supports(
-        tokio_rustls::rustls::ProtocolVersion::TLSv1_3,
-        tokio_rustls::rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+        ProtocolVersion::TLSv1_3,
+        CipherSuite::TLS13_AES_256_GCM_SHA384,
     ) {
         return None;
     }
@@ -657,7 +645,7 @@ fn client_awaiting_handoff(
         server_config.send_tls13_tickets > 0,
         "the server sends tickets"
     );
-    let mut server = tokio_rustls::rustls::ServerConnection::new(Arc::new(server_config)).unwrap();
+    let mut server = ServerConnection::new(Arc::new(server_config)).unwrap();
 
     // ClientHello out; the server's flight back.
     assert!(client.write(b"GET").is_err());
@@ -730,8 +718,8 @@ fn a_partial_record_before_the_ktls_handoff_waits_for_its_end() {
 #[test]
 fn records_after_the_servers_finished_are_not_cut_and_their_data_survives_the_handoff() {
     if !super::ktls::supports(
-        tokio_rustls::rustls::ProtocolVersion::TLSv1_3,
-        tokio_rustls::rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+        ProtocolVersion::TLSv1_3,
+        CipherSuite::TLS13_AES_256_GCM_SHA384,
     ) {
         return;
     }
@@ -757,7 +745,7 @@ fn records_after_the_servers_finished_are_not_cut_and_their_data_survives_the_ha
     );
     server_config.send_half_rtt_data = true;
     server_config.send_tls13_tickets = 0;
-    let mut server = tokio_rustls::rustls::ServerConnection::new(Arc::new(server_config)).unwrap();
+    let mut server = ServerConnection::new(Arc::new(server_config)).unwrap();
 
     assert!(client.write(b"GET").is_err());
     let hello = client.tcp_stream().take_staged_for_test();

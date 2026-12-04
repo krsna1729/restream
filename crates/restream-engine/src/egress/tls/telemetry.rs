@@ -3,7 +3,7 @@
 //! counters stay per protocol while the connection code is shared.
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio_rustls::rustls::{CipherSuite, ProtocolVersion};
+use rustls::{CipherSuite, ProtocolVersion};
 
 use super::ktls;
 

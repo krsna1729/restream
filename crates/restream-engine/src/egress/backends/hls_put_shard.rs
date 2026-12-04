@@ -19,7 +19,7 @@ use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio_rustls::rustls::ClientConfig;
+use rustls::ClientConfig;
 
 use super::compio_tcp::CompioTcpStream;
 use super::compio_tcp::TcpConnectAttempt;

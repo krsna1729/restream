@@ -228,7 +228,7 @@ pub struct RtmpFabricRegistry {
     /// The RTMPS trust-root config resolved once at creation time
     /// (`resolve_rtmps_client_config` parses PEM files — not something to
     /// redo on every rescale call), reused for any shard grown later.
-    pub(crate) rtmps_client_configs: HashMap<FeedId, Arc<tokio_rustls::rustls::ClientConfig>>,
+    pub(crate) rtmps_client_configs: HashMap<FeedId, Arc<rustls::ClientConfig>>,
 }
 
 impl RtmpFabricRegistry {
@@ -333,7 +333,7 @@ pub struct HlsPutFabricRegistry {
         FeedId,
         (
             std::sync::Arc<crate::hls::HlsStore>,
-            std::sync::Arc<tokio_rustls::rustls::ClientConfig>,
+            std::sync::Arc<rustls::ClientConfig>,
         ),
     >,
 }

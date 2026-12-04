@@ -561,7 +561,7 @@ lifecycle and probe events (dotted).
 | `RESTREAM_SRT_UDP_BUF_BYTES` | 8 MiB | socket buffer request, ingress and egress |
 | `RESTREAM_SRT_MAX_PEERS_PER_IP` | 64 | clamp 1–4096 |
 | `RESTREAM_SRT_INGRESS_WINDOW_MEMORY_BYTES` | available memory / 4 / owners | 0 disables |
-| `RESTREAM_SRT_PASSPHRASE`, `RESTREAM_SRT_PBKEYLEN` | unset, 16 | used only when no SRT ingest config is saved |
+| `RESTREAM_SRT_PASSPHRASE`, `RESTREAM_SRT_PBKEYLEN` | unset, 32 | used only when no SRT ingest config is saved |
 
 Ingest latency comes from the saved SRT ingest policy: default 250 ms, valid
 20–8000 ms. A passphrase is 10–79 bytes; key length is 16, 24 or 32
@@ -571,7 +571,9 @@ Handshake latency is directional: each receive delay is the maximum of the
 local receive request and the peer's send-delay request, not a shared maximum
 across both directions. Encrypted sessions keep independent receive and send
 keys and refresh state; receiving a peer's key refresh does not rotate local
-send keys.
+send keys. The srt-rs Owner rotates each encrypted session's send key itself at
+the KM refresh threshold, with a fresh random key, so the engine handles no
+`KeyRefreshNeeded` event. A failed rotation closes the session.
 
 The transport bounds repeatable work for packet/control processing and service
 visits so a replayed future receive head cannot repeatedly scan the whole

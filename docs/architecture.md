@@ -191,21 +191,29 @@ leaf package does not validate its downstream integration.
   The engine owns the SRT listeners, admission and egress Owner lifecycle.
 - **MoQ helpers:** `restream-moq` owns catalog/media conversion, budgets,
   tokens, URLs and TLS/QUIC configuration builders. It has Compio/QUIC,
-  `moq-net`, `hang`, Reqwest and `tokio-rustls` dependencies; it is not a
-  dependency-free wire codec. The actual endpoints, transport/session drivers,
+  `moq-net`, `hang`, Reqwest and Rustls dependencies; it is not
+  a dependency-free wire codec. The actual endpoints, transport/session drivers,
   ingest, origin and egress lifecycle remain in the engine:
   `crates/restream-engine/src/moq/` (ingest, origin),
   `crates/restream-engine/src/moq_transport/` and
-  `crates/restream-engine/src/egress/backends/moq/` (egress). A
-  `tokio-rustls` dependency used for rustls configuration does not move QUIC
-  sockets onto Tokio.
+  `crates/restream-engine/src/egress/backends/moq/` (egress).
 - **HTTP clients:** `restream-http` is the one constructor of `reqwest`
   clients (`client`, `client_builder`, `client_builder_with_pem_roots`,
   `client_builder_with_tls`). Each hands reqwest a finished rustls config
-  (ring; webpki-roots plus any caller roots), so no client needs a
+  (AWS-LC; webpki-roots plus any caller roots), so no client needs a
   process-default crypto provider or reads the platform trust store.
   `clippy.toml` bans reqwest's own constructors and its root and TLS-backend
   builder methods elsewhere.
+- **TLS provider:** Outbound HTTPS, RTMPS, and MoQ/QUIC use explicit AWS-LC
+  providers. TLS 1.3 prefers hybrid `X25519MLKEM768` key exchange and still
+  interoperates with classical-only peers. This changes key exchange, not
+  certificate authentication, and keeps TLS 1.2 available where it was
+  already supported. Compio 0.19 still needs its `ring` feature for QUIC
+  endpoint helpers, ALPN inspection and token crypto; it does not choose the
+  TLS session provider. `ring` also remains for Web Push, webhook HMAC and
+  Reqwest's unused platform-verifier path.
+  The Axum dashboard serves HTTP; any external HTTPS reverse proxy owns its
+  own TLS and needs a separate provider policy.
 - **Media engine:** `restream-engine` (`crates/restream-engine/src/`, library
   `restream_engine`) owns `MediaEngine`, pipeline admission, stages, input
   selection, shard lifecycle, thread-affine transport integration, the
