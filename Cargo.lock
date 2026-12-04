@@ -2026,9 +2026,9 @@ dependencies = [
 
 [[package]]
 name = "io-uring"
-version = "0.7.16"
+version = "0.7.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "878c26bc5e45fe089ce2ca25689260c152a87ce1d7de2ca86101efeea6973932"
+checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
 dependencies = [
  "bitflags 2.13.0",
  "cfg-if",
@@ -2075,12 +2075,12 @@ dependencies = [
 
 [[package]]
 name = "jiff"
-version = "1.0.2"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5e77cbfb9fff4798e283c2d69dff39fc2c45e7da017e5ce95b654e46ea41236"
+checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
 dependencies = [
- "jiff-core 1.0.1",
- "jiff-static 1.0.2",
+ "jiff-core 1.1.0",
+ "jiff-static 1.0.3",
  "jiff-tzdb-platform 1.0.0",
  "log",
  "portable-atomic",
@@ -2101,9 +2101,9 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "1.0.1"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6b46a105a9874634dd96231021526bf24ca04955a5998c59a9c7666e634b7b8"
+checksum = "0df46fc314b4f458aee614afcd8676ed6cb3637413aa359d47d2646cbc038b79"
 dependencies = [
  "log",
 ]
@@ -2122,11 +2122,11 @@ dependencies = [
 
 [[package]]
 name = "jiff-static"
-version = "1.0.2"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9067a0b23e5be3147d56b2dcf652b18e6b1364caca93fb157653b6fbcab23a9"
+checksum = "4996f71e569e3a3e32b925c28ef8f0027dc30bb1d594b33eeda409eea185f5c8"
 dependencies = [
- "jiff-core 1.0.1",
+ "jiff-core 1.1.0",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -2416,9 +2416,9 @@ checksum = "21909324aa58f5c284d91cac514c6d081210901dc372d7c8ea6a9d7e0406097a"
 
 [[package]]
 name = "moq-binary"
-version = "0.1.15"
+version = "0.1.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce8ac2f1d045baf95f3f717af76df28e6f97f10a5a52978b62119b3342576516"
+checksum = "c326b80c27af7815a5a79870fe98a93cfa544501d29d57bc10ab06d89d459c87"
 dependencies = [
  "bytes",
  "kio",
@@ -2458,9 +2458,9 @@ dependencies = [
 
 [[package]]
 name = "moq-loc"
-version = "0.2.32"
+version = "0.2.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a17ceba908b3f1516db66ec6e984b77ba397d60cf66ce654741c5a5b0b24a23"
+checksum = "ddec3fc03ae33a9b3972582c665f8f00bc070d289ad5b92699d40483729aebc9"
 dependencies = [
  "bytes",
  "moq-net",
@@ -2480,14 +2480,15 @@ dependencies = [
 
 [[package]]
 name = "moq-mux"
-version = "0.10.16"
+version = "0.10.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07cdf3a0bcf4fe5187a7f889ca4c557c17459fe584496cf37e015b764cc2bceb"
+checksum = "88a18f51ba5a929e10ff158939dd53e29153a9073d0cf64547e4111767459c65"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
  "bytes",
  "crc",
+ "ebml-iterable",
  "h264-parser",
  "hang",
  "kio",
@@ -3343,7 +3344,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "jiff 1.0.2",
+ "jiff 1.0.3",
  "libc",
  "libsqlite3-sys",
  "loom",
@@ -3370,7 +3371,7 @@ dependencies = [
  "scrypt",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "sqlx",
  "sysinfo",
  "tokio",
@@ -3396,7 +3397,7 @@ dependencies = [
  "restream-sync",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -3423,7 +3424,7 @@ dependencies = [
 name = "restream-domain"
 version = "0.1.0"
 dependencies = [
- "jiff 1.0.2",
+ "jiff 1.0.3",
  "proptest",
  "restream-core",
  "serde",
@@ -3447,7 +3448,7 @@ dependencies = [
  "hang",
  "httparse",
  "io-uring",
- "jiff 1.0.2",
+ "jiff 1.0.3",
  "kio",
  "libc",
  "loom",
@@ -3476,7 +3477,7 @@ dependencies = [
  "send_wrapper",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "shiguredo_mp4",
  "srt-proto",
  "srt-transport",
@@ -3549,7 +3550,7 @@ dependencies = [
  "reqwest",
  "restream-core",
  "rustls",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "webpki-roots",
 ]
 
@@ -3677,7 +3678,7 @@ version = "8.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "915e33dccbe7deb2b8a342dc4c517503fe85e0230ddbae40a4fb0220493dad9b"
 dependencies = [
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "walkdir",
 ]
 
@@ -4142,9 +4143,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
@@ -4285,7 +4286,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "smallvec",
  "thiserror 2.0.18",
  "tokio",
@@ -4322,7 +4323,7 @@ dependencies = [
  "quote",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "sqlx-core",
  "sqlx-sqlite",
  "syn 2.0.118",
@@ -4350,7 +4351,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "sha1 0.11.0",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "sqlx-core",
  "thiserror 2.0.18",
  "tracing",
@@ -4381,7 +4382,7 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "smallvec",
  "sqlx-core",
  "stringprep",
@@ -4562,9 +4563,9 @@ dependencies = [
 
 [[package]]
 name = "sysinfo"
-version = "0.40.4"
+version = "0.40.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e80749408e2d8bec0ffa303012cf4e1b3b355f4a09087b4fdf7473680f6a2de"
+checksum = "0ebe31c61260d7bc4bfc204a2d096c428a4c9ef59ca48bfa693d17fec4f129ad"
 dependencies = [
  "libc",
  "memchr",
@@ -4607,7 +4608,7 @@ dependencies = [
  "compio",
  "futures-util",
  "hang",
- "jiff 1.0.2",
+ "jiff 1.0.3",
  "libc",
  "moq-msf",
  "moq-net",
@@ -4625,7 +4626,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.3",
  "sqlx",
  "srt-proto",
  "srt-transport",
