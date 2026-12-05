@@ -2,11 +2,13 @@ use bytes::Bytes;
 use compio::quic::{Connection, ConnectionError, VarInt};
 use futures_util::future::join;
 use moq_net::transport::poll::Session as _;
+use web_transport_proto::{ConnectResponse, Settings, http::StatusCode};
 use web_transport_trait::poll::Session as _;
 
 use super::super::test_support::{LOOPBACK_SERVER_NAME, Loopback, loopback_client_tls, run};
 use super::super::wire::{
     H3_MESSAGE_ERROR, H3_REQUEST_REJECTED, H3_STREAM_CREATION_ERROR, WT_BUFFERED_STREAM_REJECTED,
+    read_frame,
 };
 use super::super::*;
 use super::session::{
@@ -123,6 +125,59 @@ fn a_connect_without_a_supported_subprotocol_is_rejected() {
 }
 
 #[test]
+fn rejected_connect_cannot_select_a_session() {
+    run(async {
+        let loopback = Loopback::new().await;
+        let protocol = "moq-lite-06";
+        let client = async {
+            let conn = loopback
+                .client
+                .connect(
+                    loopback.addr,
+                    LOOPBACK_SERVER_NAME,
+                    Some(loopback_client_tls(&["h3"])),
+                )
+                .unwrap()
+                .await
+                .unwrap();
+            webtransport::connect(conn, URL.parse().unwrap(), &[protocol]).await
+        };
+        let server = async {
+            let conn = loopback
+                .server
+                .wait_incoming()
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+            let mut control = conn.open_uni_wait().await.unwrap();
+            let mut settings = Settings::default();
+            settings.enable_webtransport(1);
+            let mut bytes = Vec::new();
+            settings.encode(&mut bytes);
+            control.write_all_chunks(&mut [bytes.into()]).await.unwrap();
+
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            read_frame(&mut recv).await.unwrap();
+            let mut bytes = Vec::new();
+            ConnectResponse::new(StatusCode::FORBIDDEN)
+                .with_protocol(protocol)
+                .encode(&mut bytes)
+                .unwrap();
+            send.write_all_chunks(&mut [bytes.into()]).await.unwrap();
+            // Keep the connection and streams alive until the client reads the response.
+            (conn, control, send, recv)
+        };
+        let (result, _server) = join(client, server).await;
+        match result {
+            Err(TransportError::Handshake(reason)) if reason.contains("403") => {}
+            Err(error) => panic!("expected CONNECT status 403, got {error}"),
+            Ok(_) => panic!("rejected CONNECT opened a session"),
+        }
+    });
+}
+
+#[test]
 fn a_stream_for_another_session_is_stopped() {
     run(async {
         let loopback = Loopback::new().await;
@@ -207,27 +262,22 @@ async fn raw_connect(
 
 #[test]
 fn malformed_connect_headers_are_rejected_without_a_panic() {
-    // The overflow panics inside the contained decode; keep its expected
-    // panic message out of the passing log.
-    crate::test_support::with_expected_panic_suppressed(|| {
-        run(async {
-            let loopback = Loopback::new().await;
-            // HEADERS whose QPACK prefix integer overflows: web-transport-proto's
-            // decoder panics on it under debug assertions.
-            let mut overflow = vec![0xff_u8; 13];
-            overflow[..2].copy_from_slice(&[0x01, 11]);
-            let missing_pseudo_headers = Bytes::from_static(&[0x01, 0x02, 0x00, 0x00]);
-            for headers in [Bytes::from(overflow), missing_pseudo_headers] {
-                let (closed, accepted) = raw_connect(&loopback, headers).await;
-                assert!(
-                    matches!(accepted, Err(TransportError::Handshake(reason)) if reason.contains("CONNECT"))
-                );
-                assert!(
-                    matches!(&closed, ConnectionError::ApplicationClosed(close) if close.error_code == VarInt::from_u32(H3_MESSAGE_ERROR)),
-                    "{closed}"
-                );
-            }
-        })
+    run(async {
+        let loopback = Loopback::new().await;
+        // HEADERS with an out-of-range QPACK prefix integer.
+        let mut overflow = vec![0xff_u8; 13];
+        overflow[..2].copy_from_slice(&[0x01, 11]);
+        let missing_pseudo_headers = Bytes::from_static(&[0x01, 0x02, 0x00, 0x00]);
+        for headers in [Bytes::from(overflow), missing_pseudo_headers] {
+            let (closed, accepted) = raw_connect(&loopback, headers).await;
+            assert!(
+                matches!(accepted, Err(TransportError::Handshake(reason)) if reason.contains("CONNECT"))
+            );
+            assert!(
+                matches!(&closed, ConnectionError::ApplicationClosed(close) if close.error_code == VarInt::from_u32(H3_MESSAGE_ERROR)),
+                "{closed}"
+            );
+        }
     });
 }
 
