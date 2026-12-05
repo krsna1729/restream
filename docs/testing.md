@@ -571,6 +571,9 @@ the spec page (`npx vite --config vite.config.ts --port 5180` in
 `test/e2e/moq`), forward it to a Mac over SSH, and record the Safari version
 and result in the pull request.
 
+The WebTransport loopback tests also verify that a non-success CONNECT response
+does not open a session, even when the response names a supported MoQ subprotocol.
+
 The actual control-room preview is a separate application E2E:
 `test/frontend/control-room.spec.ts`, test `program preview over MoQ`.
 Root Playwright projects `chromium` and `firefox-moq` run it (Firefox is

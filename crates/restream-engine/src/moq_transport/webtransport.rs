@@ -19,12 +19,8 @@
 //!   so the capsule is not discarded. A detached task reads the peer's
 //!   capsules to see its close.
 //!
-//! `web-transport-proto`'s QPACK decoding can panic on hostile input (integer
-//! overflow under debug assertions), so every decode of peer bytes runs
-//! inside [`guarded`]. Release builds have no overflow checks: there the
-//! prefix integers wrap instead, within bounds (string reads check the bytes
-//! left, a frame is at most [`MAX_FRAME_LEN`]), so a hostile CONNECT is at
-//! worst misread and rejected.
+//! HTTP/3 decoders run inside [`guarded`] to contain any parser panic on
+//! peer input. Frame reads are bounded before passing bytes to the decoder.
 
 use bytes::Bytes;
 use compio::quic::{Connection, SendStream, VarInt};
@@ -201,6 +197,12 @@ pub(super) async fn connect(
     let response = guarded(|| ConnectResponse::decode(&mut frame.as_slice()))
         .ok_or_else(|| TransportError::Handshake("malformed CONNECT response".to_owned()))?
         .map_err(|error| TransportError::Handshake(format!("WebTransport CONNECT: {error}")))?;
+    if !response.status.is_success() {
+        return Err(TransportError::Handshake(format!(
+            "WebTransport CONNECT rejected: {}",
+            response.status
+        )));
+    }
     let protocol = response
         .protocol
         .as_deref()
