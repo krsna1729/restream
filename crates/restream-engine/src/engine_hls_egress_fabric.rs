@@ -54,7 +54,7 @@ pub fn hls_put_feed_id(pipeline_id: &str) -> FeedId {
     FeedId::new(format!("hls:{pipeline_id}"))
 }
 
-type Shared = (Arc<HlsStore>, Arc<tokio_rustls::rustls::ClientConfig>);
+type Shared = (Arc<HlsStore>, Arc<rustls::ClientConfig>);
 
 /// A factory building one shard's backend on the shard's own thread (the
 /// Compio runtime is thread-affine).

@@ -68,7 +68,7 @@ pub(crate) fn spawn_rtmp_fabric_shard_group<F>(
     poller_max_events: usize,
     budget: WorkBudgetConfig,
     chunk_size: u32,
-    rtmps_client_config: Arc<tokio_rustls::rustls::ClientConfig>,
+    rtmps_client_config: Arc<rustls::ClientConfig>,
     startup_source: SharedRtmpPublishStartupSource,
     mut feed_for: F,
 ) -> Result<EgressShardGroup, RtmpFabricShardGroupError<TcpEgressPollError>>

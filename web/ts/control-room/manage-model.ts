@@ -65,7 +65,7 @@ export function pipelineDraft(pipeline: ConfigPipeline | null): PipelineDraft {
     targetGopSeconds: file?.targetGopSeconds ?? 2,
     srtMode: policy?.mode ?? "inherit",
     srtPassphrase: policy?.passphrase ?? "",
-    srtPbkeylen: policy?.pbkeylen ?? 16,
+    srtPbkeylen: policy?.pbkeylen ?? 32,
     srtLatencyMs: policy?.latencyMs == null ? "" : String(policy.latencyMs),
   };
 }

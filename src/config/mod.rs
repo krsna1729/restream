@@ -1,6 +1,7 @@
 //! Centralized application configuration.
 //! Reads environment variables once at startup and stores them in a typed struct.
 
+use restream_domain::domain::srt_ingest::DEFAULT_SRT_PBKEYLEN;
 use restream_engine::config::EngineConfig;
 use restream_engine::config::env::{env_bool, env_present, env_u32, env_u64, env_usize, env_var};
 use restream_engine::host_capacity::HostCapacity;
@@ -392,7 +393,7 @@ impl Default for AppConfig {
             no_color: false,
             rust_backtrace: None,
             srt_passphrase: None,
-            srt_pbkeylen: 16,
+            srt_pbkeylen: DEFAULT_SRT_PBKEYLEN,
             initial_admin_password: None,
             secure_session_cookies: false,
             public_url: None,
@@ -430,7 +431,7 @@ impl AppConfig {
         let srt_passphrase = env_var("RESTREAM_SRT_PASSPHRASE");
         let srt_pbkeylen = env_var("RESTREAM_SRT_PBKEYLEN")
             .and_then(|v| v.parse::<i32>().ok())
-            .unwrap_or(16);
+            .unwrap_or(DEFAULT_SRT_PBKEYLEN);
         let initial_admin_password = env_var("RESTREAM_INITIAL_ADMIN_PASSWORD");
         let secure_session_cookies = env_bool("RESTREAM_SECURE_SESSION_COOKIES").unwrap_or(false);
         let public_url = env_var("RESTREAM_PUBLIC_URL").filter(|value| !value.is_empty());

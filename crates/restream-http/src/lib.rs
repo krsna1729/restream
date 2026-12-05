@@ -4,7 +4,7 @@
 //! rustls setup takes the rustls process-default crypto provider, panics when
 //! none is installed, and trusts the platform store. Every builder here hands
 //! reqwest a finished rustls `ClientConfig` instead, so no client depends on
-//! process state: ring is its provider, and it trusts webpki-roots plus the
+//! process state: AWS-LC is its provider, and it trusts webpki-roots plus the
 //! roots its caller names. `clippy.toml` bans reqwest's own constructors, and
 //! the builder methods that would bring its rustls setup back, everywhere else.
 
@@ -13,10 +13,10 @@
 use std::sync::Arc;
 
 use reqwest::{Client, ClientBuilder};
-use tokio_rustls::rustls::crypto::ring;
-use tokio_rustls::rustls::pki_types::CertificateDer;
-use tokio_rustls::rustls::pki_types::pem::PemObject;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
+use rustls::{ClientConfig, RootCertStore};
 
 /// A client builder that trusts webpki-roots.
 pub fn client_builder() -> ClientBuilder {
@@ -64,9 +64,9 @@ fn webpki_roots() -> RootCertStore {
 
 #[allow(clippy::disallowed_methods)]
 fn tls_config(roots: RootCertStore) -> ClientConfig {
-    let mut config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let mut config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
-        .expect("ring's default provider supports TLS 1.2 and TLS 1.3")
+        .expect("the AWS-LC provider supports TLS 1.2 and TLS 1.3")
         .with_root_certificates(roots)
         .with_no_client_auth();
     // What reqwest offers on its own without the `http2` feature; it leaves a
