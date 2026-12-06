@@ -25,8 +25,8 @@ bytes = "1.12"
 jiff = "1"
 rml_rtmp = "0.8.0"
 serde = { version = "1.0", features = ["derive"] }
-srt-proto = { git = "https://github.com/krsna1729/srt-rs", rev = "2c1861977a5612a82a6bcaf9cf64127979003fd8" }
-srt-transport = { git = "https://github.com/krsna1729/srt-rs", rev = "2c1861977a5612a82a6bcaf9cf64127979003fd8", features = ["compio"] }
+srt-proto = { git = "https://github.com/krsna1729/srt-rs", rev = "9b07a6b07a03f31d6b4da747a689cdb7753e29f5" }
+srt-transport = { git = "https://github.com/krsna1729/srt-rs", rev = "9b07a6b07a03f31d6b4da747a689cdb7753e29f5", features = ["compio"] }
 tokio-util = "0.7"
 reqwest = { version = "0.13", default-features = false, features = ["stream", "cookies"] }
 serde_json = "1.0"
