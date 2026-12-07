@@ -1016,6 +1016,7 @@ export function createDeployment({ preset = "plant", seed = 7, nowMs = Date.now(
       },
       egressFabricShards: structuredClone(shards),
       containedPanics: 0,
+      droppedEvents: 0,
     };
   }
 

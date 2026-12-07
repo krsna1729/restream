@@ -383,6 +383,7 @@ export interface HealthData {
   };
   egressFabricShards?: EgressShardStatus[];
   containedPanics?: number;
+  droppedEvents?: number;
 }
 
 /** One egress fabric shard as the engine reports it (`/engine/health`

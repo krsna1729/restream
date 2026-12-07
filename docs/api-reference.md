@@ -1436,6 +1436,7 @@ Returns `EngineHealthView`:
 | `moqListener` | `restarts` (0 while MoQ ingest is off) |
 | `egressFabricShards` | One row per live shard: `protocol`, `feedId`, `shardIndex`, `state`, loop and command-queue counters |
 | `containedPanics` | Panics contained at a per-entity boundary since start |
+| `droppedEvents` | Lifecycle events not queued for the runtime event consumer since start because its 1,000-event queue was full or closed |
 | `nameResolver` | The process name resolver: `lookups` (system lookups started), `timeouts` (requests answered at their deadline), `overflows` (requests refused because its queue was full), `threads` (live lookup threads, gauge), `hungThreads` (threads still inside a lookup past the slow threshold, 500 ms or half its earliest caller's remaining time; each replaced; gauge), `capReached` (hung threads left unreplaced because the pool was at its 128-thread cap) |
 | `logging` | Log lines lost since start, per sink: `consoleDropped` (stdout and stderr, panic reports included), `fileDropped` (daily file), `historyDropped` (`app_logs` rows, including every row of a batch whose write failed); a line is lost when its sink's queue is full or its write fails |
 | `tuning.outputMaxRetries` | `RESTREAM_OUTPUT_MAX_RETRIES` |

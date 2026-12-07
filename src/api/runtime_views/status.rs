@@ -274,6 +274,9 @@ pub(crate) struct EngineHealthView {
     /// (`restream_engine::panic_boundary`); each one ended one connection, peer or
     /// output only.
     contained_panics: u64,
+    /// Lifecycle events not queued for the runtime consumer since start
+    /// because its channel was full or closed (`MediaEngine::dropped_events`).
+    dropped_events: u64,
     name_resolver: NameResolverHealthJson,
     logging: LoggingHealthJson,
     tuning: TuningHealthJson,
@@ -512,6 +515,7 @@ pub(crate) async fn health_snapshot_view(
         moq_listener: engine.moq_listener_health(),
         egress_fabric_shards,
         contained_panics: restream_engine::panic_boundary::contained_panics(),
+        dropped_events: engine.dropped_events(),
         name_resolver: name_resolver_health(),
         logging: logging_health(),
         tuning: TuningHealthJson {

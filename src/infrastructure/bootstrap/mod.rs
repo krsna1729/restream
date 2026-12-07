@@ -167,9 +167,11 @@ async fn serve(
         ),
     );
 
-    // Events emitted before the consumer below starts wait in the channel.
-    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
-    engine.set_event_sink(event_tx);
+    // Events emitted before the consumer below starts wait in the channel,
+    // up to its capacity; the engine drops and counts what does not fit.
+    let (event_tx, event_rx) =
+        tokio::sync::mpsc::channel(restream_engine::events::EVENT_SINK_CAPACITY);
+    let event_missed = engine.set_event_sink(event_tx);
 
     let sessions_for_reconciler = sessions.clone();
     // The one recording catalog writer: the media library's and
@@ -189,7 +191,7 @@ async fn serve(
         shared.clone(),
     ));
 
-    spawn_runtime_event_consumer(event_rx, &shared, &config);
+    spawn_runtime_event_consumer(event_rx, event_missed, &shared, &config);
 
     // Created before the reconciler because the reconciler converges HLS
     // pull inputs through it; the router gets the same registry from the
@@ -361,7 +363,8 @@ async fn load_srt_ingest_policy_store(
 
 /// Starts the one runtime-event consumer over the engine's event channel.
 fn spawn_runtime_event_consumer(
-    event_rx: tokio::sync::mpsc::UnboundedReceiver<restream_engine::events::Event>,
+    event_rx: tokio::sync::mpsc::Receiver<restream_engine::events::Event>,
+    event_missed: Arc<tokio::sync::Notify>,
     shared: &crate::api::state::AppStateShared,
     config: &AppConfig,
 ) {
@@ -375,6 +378,7 @@ fn spawn_runtime_event_consumer(
     supervised_task::spawn_supervised("runtime_event_consumer", move || {
         consume_runtime_events(
             event_rx.clone(),
+            event_missed.clone(),
             requests.clone(),
             runtime_state.clone(),
             disconnect_grace,
@@ -503,29 +507,40 @@ async fn run_control_loops(
     supervision.stop().await
 }
 
-/// The one runtime-event consumer: wakes the reconciler, marks the runtime
-/// state changed, and persists each event.
+/// Wakes the reconciler, invalidates runtime state and persists queued events.
+/// A coalesced drop wake separately converges current state even when the
+/// dropped event was the last one emitted.
 #[expect(
     clippy::await_holding_invalid_type,
     reason = "the one consumer holds the receiver for its lifetime; the mutex exists only so a restart after a panic resumes the same channel"
 )]
 async fn consume_runtime_events(
-    event_rx: Arc<
-        tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<restream_engine::events::Event>>,
-    >,
+    event_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<restream_engine::events::Event>>>,
+    event_missed: Arc<tokio::sync::Notify>,
     requests: Arc<crate::application::topology::ReconcileRequests>,
     runtime_state: Arc<crate::application::runtime_state::hub::StateHub>,
     disconnect_grace: std::time::Duration,
 ) {
     let mut event_rx = event_rx.lock().await;
-    while let Some(event) = event_rx.recv().await {
-        crate::application::topology::request_pass_for_event(
-            &requests,
-            &event.kind,
-            disconnect_grace,
-        );
-        runtime_state.mark_changed();
-        events::persist_runtime_event(event);
+    let mut missed = std::pin::pin!(event_missed.notified());
+    loop {
+        tokio::select! {
+            event = event_rx.recv() => {
+                let Some(event) = event else { break };
+                crate::application::topology::request_pass_for_event(
+                    &requests,
+                    &event.kind,
+                    disconnect_grace,
+                );
+                runtime_state.mark_changed();
+                events::persist_runtime_event(event);
+            }
+            () = missed.as_mut() => {
+                missed.set(event_missed.notified());
+                requests.wake_for_ingest_disconnect(disconnect_grace);
+                runtime_state.mark_changed();
+            }
+        }
     }
 }
 

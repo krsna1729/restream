@@ -45,3 +45,45 @@ fn output_job_ids_are_unique_per_attempt() {
     assert!(second.starts_with("job_out-1_"));
     assert_ne!(first, second);
 }
+
+#[tokio::test]
+async fn dropped_disconnect_still_requests_reconciliation_without_another_event() {
+    use restream_engine::events::EventKind;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let engine = super::MediaEngine::new();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let missed = engine.set_event_sink(tx);
+    engine.emit_event(EventKind::StageRegistered {
+        pipeline_id: "p1".into(),
+        encoding: "source".into(),
+    });
+    engine.emit_event(EventKind::IngestDisconnected {
+        pipeline_id: "p1".into(),
+        protocol: "rtmp".into(),
+    });
+    assert_eq!(engine.dropped_events(), 1);
+
+    let shared = crate::api::state::AppStateShared::new(&Default::default());
+    let grace = Duration::from_secs(5);
+    let started = Instant::now();
+    let consumer = super::consume_runtime_events(
+        Arc::new(tokio::sync::Mutex::new(rx)),
+        missed,
+        shared.reconcile.clone(),
+        shared.runtime_state.clone(),
+        grace,
+    );
+    let mut consumer = std::pin::pin!(consumer);
+    assert!(futures_util::poll!(&mut consumer).is_pending());
+
+    assert!(shared.reconcile.take_due(Instant::now()));
+    assert!(!shared.reconcile.take_due(started + grace));
+    assert!(
+        shared
+            .reconcile
+            .take_due(Instant::now() + grace + Duration::from_millis(10)),
+        "the grace-expiry pass was not scheduled"
+    );
+}

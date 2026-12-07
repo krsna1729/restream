@@ -114,8 +114,20 @@ impl MediaEngine {
             .map(restream_domain::timestamp::rfc3339)
     }
 
-    pub fn set_event_sink(&self, sink: tokio::sync::mpsc::UnboundedSender<crate::events::Event>) {
-        self.runtime.event_log.set_sink(sink);
+    /// Offer lifecycle events to the bounded channel created with
+    /// [`crate::events::EVENT_SINK_CAPACITY`]. A full or closed channel drops
+    /// and counts the event ([`Self::dropped_events`]) and signals the
+    /// returned notifier for the consumer to reread current state.
+    pub fn set_event_sink(
+        &self,
+        sink: tokio::sync::mpsc::Sender<crate::events::Event>,
+    ) -> Arc<tokio::sync::Notify> {
+        self.runtime.event_log.set_sink(sink)
+    }
+
+    /// Lifecycle events the event sink did not take since start.
+    pub fn dropped_events(&self) -> u64 {
+        self.runtime.event_log.sink_dropped()
     }
 
     pub fn recent_events(

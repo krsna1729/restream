@@ -53,6 +53,14 @@ impl ReconcileRequests {
         self.wake.notify_one();
     }
 
+    /// A disconnect can change the result now and again when grace ends.
+    /// Also used when a dropped event could have been a disconnect.
+    pub(crate) fn wake_for_ingest_disconnect(&self, grace: std::time::Duration) {
+        self.wake();
+        // The grace check is `elapsed < grace`; pass just after it ends.
+        self.wake_at(Instant::now() + grace + std::time::Duration::from_millis(10));
+    }
+
     /// Whether an output pass is due at `now`: consumes the dirty flag and
     /// every deadline at or before `now`.
     pub fn take_due(&self, now: Instant) -> bool {
@@ -109,11 +117,7 @@ pub fn request_pass_for_event(
     use restream_engine::events::EventKind;
     match event {
         EventKind::IngestDisconnected { .. } => {
-            requests.wake();
-            // The grace check is `elapsed < grace`; pass just after it ends.
-            requests.wake_at(
-                Instant::now() + ingest_disconnect_grace + std::time::Duration::from_millis(10),
-            );
+            requests.wake_for_ingest_disconnect(ingest_disconnect_grace);
         }
         EventKind::IngestConnected { .. }
         | EventKind::IngestProbed { .. }
