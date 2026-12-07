@@ -223,3 +223,49 @@ async fn published_keyframes_carry_the_in_band_configuration() {
         .expect("the keyframe's parameter sets were recorded");
     assert!(!config.bytes.is_empty());
 }
+
+fn raw_packet(media_type: MediaType, dts: i64, is_keyframe: bool) -> MediaPacket {
+    MediaPacket {
+        media_type,
+        track_index: 0,
+        pts: dts,
+        dts,
+        is_keyframe,
+        format: restream_core::PayloadFormat::Raw,
+        payload: bytes::Bytes::from_static(&[1, 2, 3]),
+    }
+}
+
+/// A source promoted mid-stream re-anchors once, on the activation batch's
+/// first packet: the rest of that batch keeps its spacing from it rather
+/// than collapsing onto the same DTS, which an fMP4 preview cannot mux.
+#[tokio::test]
+async fn activation_batch_keeps_its_packet_spacing() {
+    let (_engine, target, ring, _lease) = harness("publish-activation-spacing").await;
+    let registration = target.registration();
+    registration
+        .last_forwarded_dts
+        .store(5_000, std::sync::atomic::Ordering::Release);
+    registration.gate.arm_for_promotion();
+    let mut publisher = SegmentPublisher::new(Container::Ts.demux(), IngestTimestamps::default());
+    publisher.packets.extend([
+        raw_packet(MediaType::Audio, 90, false),
+        raw_packet(MediaType::Video, 100, true),
+        raw_packet(MediaType::Audio, 110, false),
+        raw_packet(MediaType::Video, 133, false),
+        raw_packet(MediaType::Video, 166, false),
+    ]);
+    let start = ring.get_write_idx();
+
+    publisher.forward_batch(&target);
+
+    let dts: Vec<i64> = (start..ring.get_write_idx())
+        .filter_map(|index| ring.read_at(index))
+        .map(|packet| packet.dts)
+        .collect();
+    assert_eq!(dts, [5_001, 5_011, 5_034, 5_067]);
+    assert_eq!(
+        registration.gate.state(),
+        crate::input_gate::InputForwardState::Active
+    );
+}
