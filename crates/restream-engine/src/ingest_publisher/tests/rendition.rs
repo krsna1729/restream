@@ -120,13 +120,13 @@ fn on_ring(ring: &RingBuffer, start: usize) -> Vec<(MediaType, i64)> {
 
 #[tokio::test]
 async fn two_renditions_reach_the_ring_merged_in_dts_order() {
-    let (engine, target, ring, _lease) = harness("renditions-merged").await;
+    let (engine, mut target, ring, _lease) = harness("renditions-merged").await;
     let start = ring.get_write_idx();
     let mut publisher = SegmentPublisher::new(variant(), IngestTimestamps::default());
-    publisher.interleave(2, Duration::from_secs(10), &target);
+    publisher.interleave(2, Duration::from_secs(10), &mut target);
 
     publisher
-        .publish(&target, b"variant segment")
+        .publish(&mut target, b"variant segment")
         .await
         .unwrap();
     assert!(
@@ -140,13 +140,16 @@ async fn two_renditions_reach_the_ring_merged_in_dts_order() {
     );
 
     publisher.select_rendition(1, audio_rendition);
-    publisher.publish(&target, b"audio segment").await.unwrap();
+    publisher
+        .publish(&mut target, b"audio segment")
+        .await
+        .unwrap();
     assert_eq!(
         recorded(&engine, "renditions-merged").await,
         (true, true),
         "the recorded probe has the variant's video and the rendition's audio"
     );
-    publisher.flush(&target);
+    publisher.flush(&mut target);
 
     let published = on_ring(&ring, start);
     assert!(
@@ -175,7 +178,7 @@ async fn a_segment_after_a_dropped_one_publishes_no_interframe_before_its_keyfra
         is_keyframe,
         ..packet(media_type, dts)
     };
-    let (_engine, target, ring, _lease) = harness("dropped-segment").await;
+    let (_engine, mut target, ring, _lease) = harness("dropped-segment").await;
     let mut publisher = SegmentPublisher::new(
         Box::new(Scripted {
             batches: VecDeque::from([
@@ -195,14 +198,14 @@ async fn a_segment_after_a_dropped_one_publishes_no_interframe_before_its_keyfra
         }),
         IngestTimestamps::default(),
     );
-    publisher.publish(&target, b"segment 0").await.unwrap();
-    publisher.end_object(&target).unwrap();
+    publisher.publish(&mut target, b"segment 0").await.unwrap();
+    publisher.end_object(&mut target).unwrap();
     let start = ring.get_write_idx();
 
     // Segment 1 fails to demux and is dropped.
     publisher.discard_failed_object();
-    publisher.publish(&target, b"segment 2").await.unwrap();
-    publisher.end_object(&target).unwrap();
+    publisher.publish(&mut target, b"segment 2").await.unwrap();
+    publisher.end_object(&mut target).unwrap();
 
     let published: Vec<(MediaType, bool)> = (start..ring.get_write_idx())
         .filter_map(|index| ring.read_at(index))
@@ -223,7 +226,7 @@ async fn a_segment_after_a_dropped_one_publishes_no_interframe_before_its_keyfra
 /// missing rendition is absent and nothing waits for it again.
 #[tokio::test]
 async fn a_missing_rendition_holds_the_variant_for_the_window_only() {
-    let (engine, target, ring, _lease) = harness("renditions-window").await;
+    let (engine, mut target, ring, _lease) = harness("renditions-window").await;
     let start = ring.get_write_idx();
     let demux = Box::new(Scripted {
         batches: VecDeque::from([video(0), video(2_000), video(4_000)]),
@@ -231,14 +234,14 @@ async fn a_missing_rendition_holds_the_variant_for_the_window_only() {
         ..Scripted::default()
     });
     let mut publisher = SegmentPublisher::new(demux, IngestTimestamps::default());
-    publisher.interleave(2, Duration::from_millis(3_000), &target);
+    publisher.interleave(2, Duration::from_millis(3_000), &mut target);
 
-    publisher.publish(&target, b"v0").await.unwrap();
+    publisher.publish(&mut target, b"v0").await.unwrap();
     assert!(
         on_ring(&ring, start).is_empty(),
         "within the window the variant waits for the audio"
     );
-    publisher.publish(&target, b"v1").await.unwrap();
+    publisher.publish(&mut target, b"v1").await.unwrap();
     assert_eq!(
         on_ring(&ring, start).last(),
         Some(&(MediaType::Video, 3_960)),
@@ -249,7 +252,7 @@ async fn a_missing_rendition_holds_the_variant_for_the_window_only() {
         (true, false),
         "media that left without the audio rendition records the probe it has"
     );
-    publisher.publish(&target, b"v2").await.unwrap();
+    publisher.publish(&mut target, b"v2").await.unwrap();
     assert_eq!(
         on_ring(&ring, start).last(),
         Some(&(MediaType::Video, 5_960)),
@@ -276,7 +279,7 @@ fn audio(from: i64) -> Vec<MediaPacket> {
 /// clock), so the two stay aligned and neither has a gap.
 #[tokio::test]
 async fn a_discontinuity_crossed_by_both_renditions_keeps_them_aligned() {
-    let (_engine, target, ring, _lease) = harness("renditions-discontinuity").await;
+    let (_engine, mut target, ring, _lease) = harness("renditions-discontinuity").await;
     let start = ring.get_write_idx();
     // Old timeline 0..4 s, then the restarted encoder from 0 again.
     let variant = Box::new(Scripted {
@@ -290,22 +293,22 @@ async fn a_discontinuity_crossed_by_both_renditions_keeps_them_aligned() {
         })
     };
     let mut publisher = SegmentPublisher::new(variant, IngestTimestamps::default());
-    publisher.interleave(2, Duration::from_secs(10), &target);
+    publisher.interleave(2, Duration::from_secs(10), &mut target);
 
-    publisher.publish(&target, b"v0").await.unwrap();
+    publisher.publish(&mut target, b"v0").await.unwrap();
     publisher.select_rendition(1, rendition);
-    publisher.publish(&target, b"a0").await.unwrap();
+    publisher.publish(&mut target, b"a0").await.unwrap();
     publisher.select_rendition(0, rendition);
-    publisher.publish(&target, b"v1").await.unwrap();
+    publisher.publish(&mut target, b"v1").await.unwrap();
     // The restart reaches the video first...
-    publisher.reanchor(&target, DiscontinuityKind::Timeline { generation: 1 });
-    publisher.publish(&target, b"v0'").await.unwrap();
+    publisher.reanchor(&mut target, DiscontinuityKind::Timeline { generation: 1 });
+    publisher.publish(&mut target, b"v0'").await.unwrap();
     // ...while the audio of the old timeline's last segment is still to come.
     publisher.select_rendition(1, rendition);
-    publisher.publish(&target, b"a1").await.unwrap();
-    publisher.reanchor(&target, DiscontinuityKind::Timeline { generation: 1 });
-    publisher.publish(&target, b"a0'").await.unwrap();
-    publisher.flush(&target);
+    publisher.publish(&mut target, b"a1").await.unwrap();
+    publisher.reanchor(&mut target, DiscontinuityKind::Timeline { generation: 1 });
+    publisher.publish(&mut target, b"a0'").await.unwrap();
+    publisher.flush(&mut target);
 
     let published = on_ring(&ring, start);
     let track = |media_type: MediaType| -> Vec<i64> {
@@ -340,7 +343,7 @@ async fn a_discontinuity_crossed_by_both_renditions_keeps_them_aligned() {
 /// generation.
 #[tokio::test]
 async fn a_sub_window_forward_jump_at_a_timeline_break_leaves_no_gap() {
-    let (_engine, target, ring, _lease) = harness("renditions-timeline-break").await;
+    let (_engine, mut target, ring, _lease) = harness("renditions-timeline-break").await;
     let start = ring.get_write_idx();
     let variant = Box::new(Scripted {
         batches: VecDeque::from([video(0), video(5_000)]),
@@ -354,21 +357,21 @@ async fn a_sub_window_forward_jump_at_a_timeline_break_leaves_no_gap() {
     };
     let mut publisher = SegmentPublisher::new(variant, IngestTimestamps::default());
     // Three target durations: the 5 s jump is inside the window.
-    publisher.interleave(2, Duration::from_secs(10), &target);
+    publisher.interleave(2, Duration::from_secs(10), &mut target);
 
-    publisher.publish(&target, b"v0").await.unwrap();
+    publisher.publish(&mut target, b"v0").await.unwrap();
     publisher.select_rendition(1, rendition);
-    publisher.publish(&target, b"a0").await.unwrap();
+    publisher.publish(&mut target, b"a0").await.unwrap();
     // The ad break reaches the video first. Its raw time is close to the
     // audio's last one, but the audio has not crossed generation 1.
     publisher.select_rendition(0, rendition);
-    publisher.reanchor(&target, DiscontinuityKind::Timeline { generation: 1 });
-    publisher.publish(&target, b"v0-ad").await.unwrap();
+    publisher.reanchor(&mut target, DiscontinuityKind::Timeline { generation: 1 });
+    publisher.publish(&mut target, b"v0-ad").await.unwrap();
     // The audio crosses the same generation and joins the video's offset.
     publisher.select_rendition(1, rendition);
-    publisher.reanchor(&target, DiscontinuityKind::Timeline { generation: 1 });
-    publisher.publish(&target, b"a0-ad").await.unwrap();
-    publisher.flush(&target);
+    publisher.reanchor(&mut target, DiscontinuityKind::Timeline { generation: 1 });
+    publisher.publish(&mut target, b"a0-ad").await.unwrap();
+    publisher.flush(&mut target);
 
     let published = on_ring(&ring, start);
     let track = |media_type: MediaType| -> Vec<i64> {
@@ -401,7 +404,7 @@ async fn a_sub_window_forward_jump_at_a_timeline_break_leaves_no_gap() {
 /// it, so the two stay aligned even though the switch jumped ahead.
 #[tokio::test]
 async fn a_variant_switch_keeps_the_renditions_aligned() {
-    let (_engine, target, ring, _lease) = harness("renditions-variant-switch").await;
+    let (_engine, mut target, ring, _lease) = harness("renditions-variant-switch").await;
     let start = ring.get_write_idx();
     let variant = Box::new(Scripted {
         batches: VecDeque::from([video(0), video(3_000)]),
@@ -414,16 +417,16 @@ async fn a_variant_switch_keeps_the_renditions_aligned() {
         })
     };
     let mut publisher = SegmentPublisher::new(variant, IngestTimestamps::default());
-    publisher.interleave(2, Duration::from_secs(10), &target);
+    publisher.interleave(2, Duration::from_secs(10), &mut target);
 
-    publisher.publish(&target, b"v0").await.unwrap();
+    publisher.publish(&mut target, b"v0").await.unwrap();
     publisher.select_rendition(1, rendition);
-    publisher.publish(&target, b"a0").await.unwrap();
+    publisher.publish(&mut target, b"a0").await.unwrap();
     // The master selects another variant: only rendition 0 re-anchors.
     publisher.select_rendition(0, rendition);
-    publisher.reanchor(&target, DiscontinuityKind::Clock);
-    publisher.publish(&target, b"v1").await.unwrap();
-    publisher.flush(&target);
+    publisher.reanchor(&mut target, DiscontinuityKind::Clock);
+    publisher.publish(&mut target, b"v1").await.unwrap();
+    publisher.flush(&mut target);
 
     let video: Vec<i64> = on_ring(&ring, start)
         .into_iter()

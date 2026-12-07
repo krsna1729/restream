@@ -162,6 +162,10 @@ The diagram shows the gate states during a promotion.
 5. `InputTimestampMapper` applies one offset so the first forwarded DTS
    follows the previous input's last DTS. PTS and DTS move by the same
    offset.
+6. Every promoted publisher (RTMP, SRT, MoQ, HLS and file ingest,
+   recirculation) first follows the source ring's successor chain
+   (`RingBuffer::follow_to_current`): an adaptive resize while it was standby
+   sealed the ring it was handed, and nothing reads a sealed ring.
 
 `tests/input_selection_loom.rs` models writer exclusion and one replay
 activation.

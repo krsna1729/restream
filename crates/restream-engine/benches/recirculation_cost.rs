@@ -90,7 +90,7 @@ fn bench_recirculation_vs_rtmp_wire_encode(c: &mut Criterion) {
             |b, &payload_bytes| {
                 let packets = make_packets(32, payload_bytes);
                 let source_ring = RingBuffer::new(64);
-                let target_ring = RingBuffer::new(64);
+                let mut target_ring = Arc::new(RingBuffer::new(64));
                 let registration = registration();
                 b.iter_batched(
                     RecirculationInputPublisher::default,
@@ -99,7 +99,7 @@ fn bench_recirculation_vs_rtmp_wire_encode(c: &mut Criterion) {
                             &source_ring,
                             0,
                             &packets,
-                            &target_ring,
+                            &mut target_ring,
                             &registration,
                         );
                         black_box(outcome);
@@ -135,7 +135,7 @@ fn bench_recirculation_vs_rtmp_wire_encode(c: &mut Criterion) {
             |b, &payload_bytes| {
                 let packets = make_packets(32, payload_bytes);
                 let source_ring = RingBuffer::new(64);
-                let target_ring = RingBuffer::new(64);
+                let mut target_ring = Arc::new(RingBuffer::new(64));
                 let registration = registration();
                 b.iter_batched(
                     || {
@@ -158,7 +158,7 @@ fn bench_recirculation_vs_rtmp_wire_encode(c: &mut Criterion) {
                             &source_ring,
                             0,
                             &packets,
-                            &target_ring,
+                            &mut target_ring,
                             &registration,
                         );
                         black_box(outcome);

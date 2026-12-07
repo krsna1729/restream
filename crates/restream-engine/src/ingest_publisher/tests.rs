@@ -90,7 +90,7 @@ fn fixture() -> Vec<u8> {
 /// publish path answers `Ok` for all of it, and nothing bogus is published.
 #[tokio::test]
 async fn garbage_never_fails_the_ts_publish_path() {
-    let (_engine, target, ring, _lease) = harness("publish-garbage").await;
+    let (_engine, mut target, ring, _lease) = harness("publish-garbage").await;
     let fixture = fixture();
 
     let mut truncated = fixture[..188 * 40].to_vec();
@@ -126,10 +126,10 @@ async fn garbage_never_fails_the_ts_publish_path() {
             let mut publisher =
                 SegmentPublisher::new(Container::Ts.demux(), IngestTimestamps::default());
             publisher
-                .publish(&target, chunk)
+                .publish(&mut target, chunk)
                 .await
                 .unwrap_or_else(|error| panic!("{name}: publish refused the chunk: {error}"));
-            publisher.flush(&target);
+            publisher.flush(&mut target);
             published_since(&ring, start);
         }
         // Several chunks at once, and an object end, as file ingest ends a
@@ -138,14 +138,14 @@ async fn garbage_never_fails_the_ts_publish_path() {
             SegmentPublisher::new(Container::Ts.demux(), IngestTimestamps::default());
         for chunk in bytes.chunks(1024) {
             publisher
-                .publish(&target, chunk)
+                .publish(&mut target, chunk)
                 .await
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
         }
         publisher
-            .end_object(&target)
+            .end_object(&mut target)
             .unwrap_or_else(|error| panic!("{name}: end_object refused: {error}"));
-        publisher.flush(&target);
+        publisher.flush(&mut target);
         if undecodable {
             let published = published_since(&ring, case_start);
             assert!(
@@ -161,24 +161,24 @@ async fn garbage_never_fails_the_ts_publish_path() {
 /// not stop the rest of the stream from publishing.
 #[tokio::test]
 async fn a_corrupt_stretch_still_publishes_the_rest() {
-    let (_engine, target, ring, _lease) = harness("publish-corrupt-stretch").await;
+    let (_engine, mut target, ring, _lease) = harness("publish-corrupt-stretch").await;
     let fixture = fixture();
     let mut publisher = SegmentPublisher::new(Container::Ts.demux(), IngestTimestamps::default());
     let start = ring.get_write_idx();
 
     for chunk in pseudo_random(PUBLISH_CHUNK_BYTES, 3).chunks(4096) {
         publisher
-            .publish(&target, chunk)
+            .publish(&mut target, chunk)
             .await
             .expect("garbage does not fail the publisher");
     }
     for chunk in fixture.chunks(PUBLISH_CHUNK_BYTES) {
         publisher
-            .publish(&target, chunk)
+            .publish(&mut target, chunk)
             .await
             .expect("the fixture does not fail the publisher");
     }
-    publisher.flush(&target);
+    publisher.flush(&mut target);
 
     let packets = published_since(&ring, start);
     let video = packets
@@ -199,16 +199,16 @@ async fn a_corrupt_stretch_still_publishes_the_rest() {
 /// a keyframe carries the configuration generation its sets started.
 #[tokio::test]
 async fn published_keyframes_carry_the_in_band_configuration() {
-    let (_engine, target, ring, _lease) = harness("publish-records-config").await;
+    let (_engine, mut target, ring, _lease) = harness("publish-records-config").await;
     let mut publisher = SegmentPublisher::new(Container::Ts.demux(), IngestTimestamps::default());
     let start = ring.get_write_idx();
     for chunk in fixture().chunks(PUBLISH_CHUNK_BYTES) {
         publisher
-            .publish(&target, chunk)
+            .publish(&mut target, chunk)
             .await
             .expect("fixture publishes");
     }
-    publisher.flush(&target);
+    publisher.flush(&mut target);
 
     let last_keyframe = (start..ring.get_write_idx())
         .rev()
@@ -241,8 +241,8 @@ fn raw_packet(media_type: MediaType, dts: i64, is_keyframe: bool) -> MediaPacket
 /// than collapsing onto the same DTS, which an fMP4 preview cannot mux.
 #[tokio::test]
 async fn activation_batch_keeps_its_packet_spacing() {
-    let (_engine, target, ring, _lease) = harness("publish-activation-spacing").await;
-    let registration = target.registration();
+    let (_engine, mut target, ring, _lease) = harness("publish-activation-spacing").await;
+    let registration = target.registration().clone();
     registration
         .last_forwarded_dts
         .store(5_000, std::sync::atomic::Ordering::Release);
@@ -257,7 +257,7 @@ async fn activation_batch_keeps_its_packet_spacing() {
     ]);
     let start = ring.get_write_idx();
 
-    publisher.forward_batch(&target);
+    publisher.forward_batch(&mut target);
 
     let dts: Vec<i64> = (start..ring.get_write_idx())
         .filter_map(|index| ring.read_at(index))
@@ -268,4 +268,35 @@ async fn activation_batch_keeps_its_packet_spacing() {
         registration.gate.state(),
         crate::input_gate::InputForwardState::Active
     );
+}
+
+/// Another selected producer's probe resized the shared ring while this
+/// source was standby: the batch that promotes it, and what follows, go to
+/// the ring that replaced the one its target opened with, not the sealed
+/// ring no reader follows anymore.
+#[tokio::test]
+async fn activation_publishes_into_the_ring_resized_while_standby() {
+    let name = "publish-activation-resized";
+    let (engine, mut target, ring, _lease) = harness(name).await;
+    let gate = target.registration().gate.clone();
+    gate.demote();
+    let resized = engine
+        .adapt_pipeline_ring(name, 30.0, 16)
+        .await
+        .expect("sixteen audio tracks resize the ring");
+    gate.arm_for_promotion();
+    let mut publisher = SegmentPublisher::new(Container::Ts.demux(), IngestTimestamps::default());
+
+    publisher.packets.extend([
+        raw_packet(MediaType::Video, 100, true),
+        raw_packet(MediaType::Audio, 110, false),
+    ]);
+    publisher.forward_batch(&mut target);
+    publisher
+        .packets
+        .push(raw_packet(MediaType::Video, 133, false));
+    publisher.forward_batch(&mut target);
+
+    assert_eq!(ring.get_write_idx(), 0, "nothing reached the sealed ring");
+    assert_eq!(resized.get_write_idx(), 3);
 }

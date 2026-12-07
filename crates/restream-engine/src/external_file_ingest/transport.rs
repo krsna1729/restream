@@ -49,7 +49,7 @@ async fn pump_stdout_inner(
     mut stdout: ChildStdout,
     publisher: &mut SegmentPublisher,
 ) -> Result<(), String> {
-    let target = runtime
+    let mut target = runtime
         .engine
         .open_publish_target(
             runtime.pipeline_id.clone(),
@@ -72,7 +72,7 @@ async fn pump_stdout_inner(
         }
         // Cancellation is observed at every bounded (at most 64 KiB) read.
         publisher
-            .publish(&target, &buf[..read])
+            .publish(&mut target, &buf[..read])
             .await
             .map_err(|error| format!("Failed to demux ffmpeg stdout: {error}"))?;
     }

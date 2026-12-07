@@ -223,6 +223,10 @@ impl RtmpPublisherMedia {
         else {
             return;
         };
+        // Another selected producer may have resized the shared ring while
+        // this publisher was standby: replay into the ring that superseded
+        // the one it was handed, not the sealed one.
+        RingBuffer::follow_to_current(&mut self.ring);
 
         let mut replay = self.standby_gop.take_replay();
         for (index, packet) in replay.iter_mut().enumerate() {

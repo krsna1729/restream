@@ -188,7 +188,7 @@ async fn each_publish_unit_converts_at_most_one_fmp4_step() {
     let (context, _lease) = context().await;
     let ring = context.ring.clone();
     let shared_init = context.init.clone();
-    let target = context
+    let mut target = context
         .engine
         .open_publish_target(context.pipeline_id, context.registration, context.ring)
         .await
@@ -224,7 +224,7 @@ async fn each_publish_unit_converts_at_most_one_fmp4_step() {
     let mut most = 0;
     while !state.outbox.is_empty() {
         let before = ring.get_write_idx();
-        if let Err(failure) = publish_next_chunk(&mut state, &target).await {
+        if let Err(failure) = publish_next_chunk(&mut state, &mut target).await {
             panic!("the segment publishes: {}", failure.rejection);
         }
         most = most.max(ring.get_write_idx() - before);

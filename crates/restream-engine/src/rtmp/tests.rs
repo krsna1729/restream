@@ -13,3 +13,4 @@ include!("tests/egress_startup.rs");
 include!("tests/flv.rs");
 include!("tests/admission.rs");
 include!("tests/panic_containment.rs");
+include!("tests/promotion.rs");

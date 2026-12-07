@@ -611,69 +611,6 @@ async fn owner_publishes_media_in_order_and_reports_only_probes() {
     );
 }
 
-/// A standby publisher caches its GOP on the owner; once the gate is armed
-/// for promotion, the next complete GOP is replayed with the sequence headers
-/// first, and its keyframe times are recorded.
-#[test]
-fn standby_publisher_promotes_with_headers_before_the_cached_gop() {
-    use crate::input_gate::InputPacketGate;
-    use restream_core::MediaType;
-    let gate = Arc::new(InputPacketGate::standby());
-    let ring = Arc::new(restream_sync::RingBuffer::new(64));
-    let mut media = super::ingest_media::RtmpPublisherMedia {
-        registration: crate::ingest_registry::IngestRegistration {
-            cancel_token: CancellationToken::new(),
-            attempt_id: 1,
-            input_id: "standby".to_string(),
-            gate: gate.clone(),
-            last_forwarded_dts: Arc::new(std::sync::atomic::AtomicI64::new(1_000)),
-            preview_ring: Arc::new(arc_swap::ArcSwapOption::empty()),
-        },
-        ring: ring.clone(),
-        bytes_received: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        first_media_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        ingest_metrics: Arc::new(crate::stage_metrics::StageMetrics::new()),
-        last_progress_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        keyframe_times: Arc::new(std::sync::Mutex::new(Vec::new())),
-        video_sequence_header: Arc::new(std::sync::Mutex::new(None)),
-        audio_sequence_header: Arc::new(std::sync::Mutex::new(None)),
-        timestamp_mapper: crate::input_gate::InputTimestampMapper::default(),
-        standby_gop: restream_sync::standby_gop::StandbyGopCache::default(),
-        video_probed: false,
-        audio_probed: false,
-    };
-    let keyframe = |ts: u8| bytes::Bytes::from(vec![0x17, 0x01, 0, 0, 0, 0, 0, 0, 1, 0x65, ts]);
-    let inter = bytes::Bytes::from(vec![0x27, 0x01, 0, 0, 0, 0, 0, 0, 1, 0x41]);
-
-    let _ = media.on_video(bytes::Bytes::from_static(&AVC_SEQUENCE_HEADER), 0);
-    let _ = media.on_video(keyframe(1), 40);
-    let _ = media.on_video(inter.clone(), 80);
-    assert_eq!(ring.get_write_idx(), 0, "standby publishes nothing");
-
-    gate.arm_for_promotion();
-    let _ = media.on_video(inter, 120);
-
-    let published: Vec<_> = (0..ring.get_write_idx())
-        .map(|index| ring.read_at(index).unwrap())
-        .collect();
-    assert!(published.len() >= 3, "{} packets", published.len());
-    assert_eq!(
-        published[0].payload.as_ref(),
-        &AVC_SEQUENCE_HEADER[..],
-        "the sequence header precedes the replayed GOP"
-    );
-    let first_media = published.iter().position(|packet| packet.is_keyframe).unwrap();
-    assert!(published[first_media].dts > published[0].dts);
-    assert!(
-        published
-            .windows(2)
-            .all(|pair| pair[0].dts <= pair[1].dts),
-        "replayed in DTS order"
-    );
-    assert!(published.iter().all(|packet| packet.media_type == MediaType::Video));
-    assert!(!media.keyframe_times.lock().unwrap().is_empty());
-}
-
 /// A playing client's commands must be handled while media flows: stopping
 /// playback (closeStream) mid-stream detaches the server's ring reader
 /// instead of waiting until the play loop ends on its own.

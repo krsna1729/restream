@@ -24,13 +24,14 @@ pub struct RecirculationInputPublisher {
 
 impl RecirculationInputPublisher {
     /// Republish `units`, read from `source` starting at `first_sequence`,
-    /// into `ring`.
+    /// into `ring`, which a promotion moves to the ring that superseded it
+    /// (a resize while this input was standby).
     pub fn publish(
         &mut self,
         source: &RingBuffer,
         first_sequence: usize,
         units: &[Arc<MediaPacket>],
-        ring: &RingBuffer,
+        ring: &mut Arc<RingBuffer>,
         registration: &IngestRegistration,
     ) -> RecirculationPublishOutcome {
         if units.is_empty() {
@@ -46,7 +47,7 @@ impl RecirculationInputPublisher {
         packets: &mut Vec<MediaPacket>,
         source: &RingBuffer,
         first_sequence: usize,
-        ring: &RingBuffer,
+        ring: &mut Arc<RingBuffer>,
         registration: &IngestRegistration,
     ) -> RecirculationPublishOutcome {
         let first_keyframe = packets
@@ -76,6 +77,9 @@ impl RecirculationInputPublisher {
             let Some(lease) = registration.gate.try_enter(replay_boundary) else {
                 return RecirculationPublishOutcome::default();
             };
+            // Another selected producer may have resized the target ring
+            // while this input was standby: replay into its successor.
+            RingBuffer::follow_to_current(ring);
             *packets = self.standby_gop.take_replay();
             (lease, false)
         };
@@ -162,7 +166,7 @@ mod tests {
 
     #[test]
     fn recirculation_publisher_forwards_active_input_batch() {
-        let ring = RingBuffer::new(16);
+        let mut ring = Arc::new(RingBuffer::new(16));
         let registration = registration(Arc::new(InputPacketGate::active()), i64::MIN);
         let mut publisher = RecirculationInputPublisher::default();
         let video = packet_with_payload(
@@ -182,7 +186,7 @@ mod tests {
             &RingBuffer::new(1),
             0,
             &[video.clone(), audio.clone()],
-            &ring,
+            &mut ring,
             &registration,
         );
 
@@ -209,14 +213,14 @@ mod tests {
         let units: Vec<_> = (0..2)
             .map(|sequence| source.read_at(sequence).unwrap())
             .collect();
-        let ring = RingBuffer::new(16);
+        let mut ring = Arc::new(RingBuffer::new(16));
         let registration = registration(Arc::new(InputPacketGate::active()), i64::MIN);
 
         let outcome = RecirculationInputPublisher::default().publish(
             &source,
             0,
             &units,
-            &ring,
+            &mut ring,
             &registration,
         );
 
@@ -233,7 +237,7 @@ mod tests {
 
     #[test]
     fn recirculation_publisher_keeps_target_ring_bounded_when_reader_lags() {
-        let ring = RingBuffer::new(2);
+        let mut ring = Arc::new(RingBuffer::new(2));
         let registration = registration(Arc::new(InputPacketGate::active()), i64::MIN);
         let mut publisher = RecirculationInputPublisher::default();
 
@@ -246,7 +250,7 @@ mod tests {
                 packet(MediaType::Video, 30, false),
                 packet(MediaType::Audio, 40, false),
             ],
-            &ring,
+            &mut ring,
             &registration,
         );
 
@@ -265,7 +269,7 @@ mod tests {
 
     #[test]
     fn recirculation_publisher_replays_standby_gop_on_promotion() {
-        let ring = RingBuffer::new(16);
+        let mut ring = Arc::new(RingBuffer::new(16));
         let gate = Arc::new(InputPacketGate::standby());
         let registration = registration(gate.clone(), 100);
         let mut publisher = RecirculationInputPublisher::default();
@@ -277,7 +281,7 @@ mod tests {
                 packet(MediaType::Video, 10, true),
                 packet(MediaType::Video, 20, false),
             ],
-            &ring,
+            &mut ring,
             &registration,
         );
         gate.arm_for_promotion();
@@ -285,7 +289,7 @@ mod tests {
             &RingBuffer::new(1),
             0,
             &[packet(MediaType::Audio, 30, false)],
-            &ring,
+            &mut ring,
             &registration,
         );
 
@@ -305,5 +309,46 @@ mod tests {
         assert_eq!(second.dts, 111);
         assert_eq!(third.dts, 121);
         assert_eq!(registration.last_forwarded_dts.load(Ordering::Acquire), 121);
+    }
+
+    /// The target pipeline's ring was resized while this input was standby:
+    /// the promotion replays into the ring that replaced it, not the sealed
+    /// ring no reader follows anymore.
+    #[test]
+    fn recirculation_promotion_publishes_into_the_resized_ring() {
+        let original = Arc::new(RingBuffer::new(16));
+        let resized = Arc::new(RingBuffer::new(64));
+        let mut ring = original.clone();
+        let gate = Arc::new(InputPacketGate::standby());
+        let registration = registration(gate.clone(), 100);
+        let mut publisher = RecirculationInputPublisher::default();
+        let source = RingBuffer::new(1);
+
+        publisher.publish(
+            &source,
+            0,
+            &[packet(MediaType::Video, 10, true)],
+            &mut ring,
+            &registration,
+        );
+        original.seal_and_forward(resized.clone());
+        gate.arm_for_promotion();
+        for dts in [20, 30] {
+            publisher.publish(
+                &source,
+                0,
+                &[packet(MediaType::Audio, dts, false)],
+                &mut ring,
+                &registration,
+            );
+        }
+
+        assert!(Arc::ptr_eq(&ring, &resized));
+        assert_eq!(
+            original.get_write_idx(),
+            0,
+            "nothing reached the sealed ring"
+        );
+        assert_eq!(resized.get_write_idx(), 3);
     }
 }
