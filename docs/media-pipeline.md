@@ -166,6 +166,9 @@ The diagram shows the gate states during a promotion.
    recirculation) first follows the source ring's successor chain
    (`RingBuffer::follow_to_current`): an adaptive resize while it was standby
    sealed the ring it was handed, and nothing reads a sealed ring.
+7. An RTMP promotion replays the cached FLV sequence headers ahead of the
+   GOP and records the video header's parameter sets on the ring, as the
+   active path does for each sequence header it forwards.
 
 `tests/input_selection_loom.rs` models writer exclusion and one replay
 activation.

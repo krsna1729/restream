@@ -104,3 +104,21 @@ fn standby_promotion_publishes_into_the_resized_ring() {
     assert!(published.iter().any(|packet| packet.is_keyframe));
     assert_eq!(published.last().map(|packet| packet.dts), Some(1_121));
 }
+
+/// A promoted publisher's ring carries the parameter sets of its cached
+/// sequence header, as an active publisher's does once it sends one: a
+/// reader that joins after the promotion (HLS, TS egress) can decode.
+#[test]
+fn standby_promotion_sets_the_rings_parameter_sets_from_the_cached_header() {
+    let gate = Arc::new(crate::input_gate::InputPacketGate::standby());
+    let ring = Arc::new(RingBuffer::new(64));
+    let mut media = standby_publisher_media(&gate, ring.clone());
+
+    promote_standby(&mut media, || {});
+
+    assert_eq!(
+        ring.video_parameter_sets(),
+        flv_config_annexb_parameter_sets(&AVC_SEQUENCE_HEADER),
+    );
+    assert!(ring.video_parameter_sets().is_some());
+}
