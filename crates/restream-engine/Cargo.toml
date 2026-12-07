@@ -78,8 +78,8 @@ shiguredo_mp4 = "2026.5.0"
 # srt-rs: pinned by commit (its history is in that repository). SRT ingress
 # and egress both run on `srt_transport::compio::Owner`; ingress attaches each
 # `owner_plans` entry with `Owner::listen_planned`.
-srt_proto = { package = "srt-proto", git = "https://github.com/krsna1729/srt-rs", rev = "b3880fa7bb9faadec6984914aaf037b394b64781" }
-srt-transport = { git = "https://github.com/krsna1729/srt-rs", rev = "b3880fa7bb9faadec6984914aaf037b394b64781", features = ["compio"] }
+srt_proto = { package = "srt-proto", git = "https://github.com/krsna1729/srt-rs", rev = "569288e89392c1d1551576bc8428ca0254098eeb" }
+srt-transport = { git = "https://github.com/krsna1729/srt-rs", rev = "569288e89392c1d1551576bc8428ca0254098eeb", features = ["compio"] }
 # Bounded shard command channel with both blocking and Future-based receive, so
 # a backend that owns a thread-affine completion runtime can await commands
 # alongside its own I/O without a second wake source.
