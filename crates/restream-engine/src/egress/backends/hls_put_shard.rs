@@ -451,12 +451,45 @@ impl<P: RtmpReadinessPoller> HlsPutShardBackend<P> {
     /// Drive one slot as far as it can go now, then index the deadline it
     /// is left with. Every deadline a slot gains is set here or in
     /// `resolved`; the other paths only clear one.
+    ///
+    /// Fault domain: a panic while driving one output fails that output, as
+    /// `LeafCommon::advance` does for a leaf, not the shard thread and every
+    /// other output on it.
     fn drive(&mut self, key: LeafKey, now: Instant) {
-        self.drive_slot(key, now);
-        if let Some(slot) = self.slots.get_mut(key) {
-            report_drops(slot);
+        let visit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.drive_slot(key, now);
+            if let Some(slot) = self.slots.get_mut(key) {
+                report_drops(slot);
+            }
+        }));
+        if let Err(payload) = visit {
+            self.slot_panicked(key, payload.as_ref());
+            return;
         }
         self.index_deadline(key);
+    }
+
+    /// End the output whose slot visit panicked: its status records why and
+    /// its application task retries it. The slot's state is left as the
+    /// unwind found it, so the slot and its connection are dropped. What the
+    /// backend shares between slots is safe to observe after the unwind:
+    /// the deadline heap and ready queue tolerate stale entries.
+    fn slot_panicked(&mut self, key: LeafKey, payload: &(dyn std::any::Any + Send)) {
+        let detail = crate::panic_boundary::record_contained(payload);
+        if let Some(slot) = self.slots.get(key) {
+            tracing::error!(
+                output_id = %slot.output_id,
+                %detail,
+                "hls put upload panicked; the output is closed and retried"
+            );
+            let phase = slot.in_flight.as_ref().map_or("upload_segment", |request| {
+                upload_policy::phase(&request.target)
+            });
+            slot.progress
+                .record_upload_failure(phase, format!("upload panicked: {detail}"), None);
+            slot.progress.mark_terminated_unexpectedly();
+        }
+        self.close_slot(key);
     }
 
     /// Give `key`'s current deadline a live heap entry, unless it has one.
