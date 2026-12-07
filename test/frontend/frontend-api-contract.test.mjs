@@ -332,6 +332,13 @@ test("frontend API helpers preserve response fields and run diagnostics centrall
       );
     }
 
+    if (String(url) === "/api/v1/engine/health") {
+      return new Response(
+        JSON.stringify({ droppedEvents: 3 }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
     return new Response(
       JSON.stringify({
         logs: [
@@ -351,11 +358,13 @@ test("frontend API helpers preserve response fields and run diagnostics centrall
   const api = await loadApiModule();
   const caps = await api.getAudioCapsPayload();
   const logs = await api.getLogs({ pipelineId: "pipe-1", outputId: "out-1" }, 1);
+  const health = await api.getEngineHealth();
   const controller = new AbortController();
   const report = await api.runPipelineDiagnostics("pipe 1", controller.signal);
 
   assert.equal(caps.caps["youtube:rtmp"].maxTracks, 2);
   assert.equal(logs.logs[0].fields, '{"state":"running"}');
+  assert.equal(health.droppedEvents, 3);
   assert.equal(report.protocol, "srt");
   const diagnosticsRequest = requests.find(({ url }) =>
     url.endsWith("/diagnostics/run"),

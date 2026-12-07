@@ -6,16 +6,25 @@
 //!
 //! The log is bounded at `MAX_EVENTS` entries (FIFO eviction). All access
 //! is through a `std::sync::Mutex` so the log can be written from tokio
-//! tasks and blocking OS threads alike without async overhead.
+//! tasks and blocking OS threads alike without async overhead. Each event
+//! is also offered to the application's bounded sink: emitting never waits
+//! for queue space. Drops are counted and signal one coalescing wake so
+//! the application can reread current state without the missing event.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use serde::Serialize;
+use tokio::sync::{Notify, mpsc};
 
 /// Maximum number of events retained. Oldest are evicted when exceeded.
 pub const MAX_EVENTS: usize = 1000;
+
+/// Events the sink holds for its consumer: it may fall as far behind as the
+/// log retains.
+pub const EVENT_SINK_CAPACITY: usize = MAX_EVENTS;
 
 // ─── Event kinds ─────────────────────────────────────────────────────────────
 
@@ -217,12 +226,20 @@ pub struct Event {
 
 pub struct EventLog {
     inner: Mutex<EventLogInner>,
-    sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Event>>>,
+    /// Events the sink did not take since start: its channel was full, or
+    /// its consumer gone.
+    sink_dropped: AtomicU64,
+}
+
+struct EventSink {
+    tx: mpsc::Sender<Event>,
+    missed: Arc<Notify>,
 }
 
 struct EventLogInner {
     events: VecDeque<Event>,
     next_seq: u64,
+    sink: Option<EventSink>,
 }
 
 impl Default for EventLog {
@@ -237,35 +254,52 @@ impl EventLog {
             inner: Mutex::new(EventLogInner {
                 events: VecDeque::with_capacity(MAX_EVENTS),
                 next_seq: 1,
+                sink: None,
             }),
-            sink: Mutex::new(None),
+            sink_dropped: AtomicU64::new(0),
         }
     }
 
-    pub fn set_sink(&self, sink: tokio::sync::mpsc::UnboundedSender<Event>) {
-        *restream_sync::lock::lock(&self.sink) = Some(sink);
+    /// Offer every event emitted from now on to `tx`, created with
+    /// [`EVENT_SINK_CAPACITY`]. The sink's single consumer awaits the returned
+    /// notifier for a coalesced wake whenever an event could not be sent.
+    pub fn set_sink(&self, tx: mpsc::Sender<Event>) -> Arc<Notify> {
+        let missed = Arc::new(Notify::new());
+        restream_sync::lock::lock(&self.inner).sink = Some(EventSink {
+            tx,
+            missed: missed.clone(),
+        });
+        missed
     }
 
-    /// Emit an event. The oldest event is dropped when the log is full.
+    /// Events the sink did not take since start.
+    pub fn sink_dropped(&self) -> u64 {
+        self.sink_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Emit an event. The oldest event is evicted when the log is full; the
+    /// sink gets the new event as long as its channel is open and has room.
     pub fn emit(&self, kind: EventKind) {
-        let event = {
-            let mut inner = restream_sync::lock::lock(&self.inner);
-            let seq = inner.next_seq;
-            inner.next_seq += 1;
-            if inner.events.len() >= MAX_EVENTS {
-                inner.events.pop_front();
-            }
-            let event = Event {
-                seq,
-                timestamp: SystemTime::now(),
-                kind,
-            };
-            inner.events.push_back(event.clone());
-            event
+        let mut inner = restream_sync::lock::lock(&self.inner);
+        let event = Event {
+            seq: inner.next_seq,
+            timestamp: SystemTime::now(),
+            kind,
         };
-        if let Some(sink) = restream_sync::lock::lock(&self.sink).as_ref() {
-            let _ = sink.send(event);
+        inner.next_seq += 1;
+        if inner.events.len() == MAX_EVENTS {
+            inner.events.pop_front();
         }
+        if let Some(sink) = &inner.sink {
+            match sink.tx.try_reserve() {
+                Ok(permit) => permit.send(event.clone()),
+                Err(_) => {
+                    self.sink_dropped.fetch_add(1, Ordering::Relaxed);
+                    sink.missed.notify_one();
+                }
+            }
+        }
+        inner.events.push_back(event);
     }
 
     /// Return up to `limit` most-recent events, optionally filtered by pipeline.
@@ -571,11 +605,46 @@ mod tests {
     #[test]
     fn set_sink_receives_emitted_events() {
         let log = EventLog::new();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(EVENT_SINK_CAPACITY);
         log.set_sink(tx);
         log.emit(connected("p1"));
 
         let event = rx.try_recv().expect("event in channel");
         assert_eq!(event.kind.pipeline_id(), "p1");
+        assert_eq!(log.sink_dropped(), 0);
+    }
+
+    /// A consumer that stops reading never stalls the engine thread that
+    /// emits: once its channel is full, each further event is dropped from
+    /// the sink and counted, while the log still records it. Room the
+    /// consumer frees is used again.
+    #[test]
+    fn a_full_sink_drops_and_counts_events_without_blocking() {
+        let log = EventLog::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        log.set_sink(tx);
+
+        for pipeline in ["p1", "p2", "p3", "p4"] {
+            log.emit(connected(pipeline));
+        }
+
+        assert_eq!(log.sink_dropped(), 2);
+        assert_eq!(log.recent(10, Some("p4"))[0].kind.pipeline_id(), "p4");
+        let delivered: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|event| event.kind.pipeline_id().to_string())
+            .collect();
+        assert_eq!(delivered, ["p1", "p2"]);
+        log.emit(connected("p5"));
+        assert_eq!(log.sink_dropped(), 2);
+        assert_eq!(
+            rx.try_recv()
+                .map(|event| event.kind.pipeline_id().to_string()),
+            Ok("p5".to_string())
+        );
+
+        drop(rx);
+        log.emit(connected("p6"));
+        assert_eq!(log.sink_dropped(), 3, "a closed sink also counts");
+        assert_eq!(log.recent(1, None)[0].kind.pipeline_id(), "p6");
     }
 }

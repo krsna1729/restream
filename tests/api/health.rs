@@ -392,6 +392,27 @@ async fn health_and_dashboard_runtime_fail_when_pipeline_list_fails() {
 }
 
 #[tokio::test]
+async fn health_endpoint_counts_events_that_did_not_reach_the_sink() {
+    let (app, _, engine) = test_app_with_engine().await;
+    let cookie = login(&app).await;
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    engine.set_event_sink(tx);
+    for pipeline_id in ["kept", "dropped"] {
+        engine.emit_event(restream_engine::events::EventKind::StageRegistered {
+            pipeline_id: pipeline_id.into(),
+            encoding: "source".into(),
+        });
+    }
+
+    let resp = app
+        .oneshot(auth_req("GET", "/api/v1/engine/health", &cookie, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["droppedEvents"], 1);
+}
+
+#[tokio::test]
 async fn health_endpoint_exposes_probe_and_egress_fault_fields() {
     let (app, _, engine) = test_app_with_engine().await;
     let cookie = login(&app).await;
