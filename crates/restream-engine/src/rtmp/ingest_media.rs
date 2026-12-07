@@ -240,6 +240,15 @@ impl RtmpPublisherMedia {
         if lease.activated()
             && let Some(first_dts) = first_dts
         {
+            // The active path records a sequence header's parameter sets as
+            // it forwards it; the replayed header must record them too.
+            if let Some(parameter_sets) = promotion_headers
+                .0
+                .as_deref()
+                .and_then(flv_config_annexb_parameter_sets)
+            {
+                self.ring.set_video_parameter_sets(parameter_sets);
+            }
             push_promotion_headers(&self.ring, promotion_headers, first_dts.saturating_sub(1));
         }
         if let Some(last) = replay.iter().max_by_key(|packet| packet.dts) {
