@@ -11,6 +11,8 @@ use crate::egress::command::{FeedId, ShardId};
 use crate::egress::policy::LeafPolicy;
 use crate::egress::shard::{EgressShardConfig, EgressShardHandle};
 
+mod panic;
+
 #[derive(Debug, Clone)]
 struct Seen {
     method: String,

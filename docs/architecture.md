@@ -588,6 +588,7 @@ many entities, so each entity has a panic boundary where its bytes enter:
 | Entity | Boundary | On panic |
 |---|---|---|
 | Egress output | `egress::leaf::LeafCommon::advance` | That output fails (`engine_panic`, retryable). The shard keeps serving the rest |
+| HLS PUT output on the egress fabric | Slot visit in `egress::backends::hls_put_shard::HlsPutShardBackend::drive` | That output closes, its upload status records the panic and its task retries it. The shard keeps uploading the other outputs |
 | RTMP ingest connection | Connection future in `rtmp::listener::run_compio_owner` | That connection closes. Its parser charge and gate lease drop with it |
 | SRT ingest peer | `srt::ingress_owner::OwnerLoop::contain_peer_media` | That peer's media state is discarded without flush and the peer is disconnected. Its Owner byte budget share returns |
 | MoQ connection (handshake, publisher or origin viewer) | Connection task in `moq::ingest::listener::accept_loop` | That connection closes (`restream.moq.ingest.connection_panicked`). Its connection and per-client slots, its viewer slot and generation attachment drop with it; an admitted publisher's attempt ends as `abandoned`. The listener thread keeps serving the rest |
