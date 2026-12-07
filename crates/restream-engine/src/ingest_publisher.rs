@@ -747,10 +747,12 @@ impl SegmentPublisher {
         {
             self.packets.drain(..first_keyframe);
         }
-        for packet in &mut self.packets {
+        // Only the activation batch's first packet re-anchors the offset;
+        // the rest keep their spacing from it.
+        for (index, packet) in self.packets.iter_mut().enumerate() {
             self.timestamps.promotion.map_packet(
                 packet,
-                lease.activated(),
+                lease.activated() && index == 0,
                 &registration.last_forwarded_dts,
             );
         }
