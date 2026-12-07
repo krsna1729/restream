@@ -4418,7 +4418,7 @@ dependencies = [
 [[package]]
 name = "srt-lifecycle"
 version = "0.1.0"
-source = "git+https://github.com/krsna1729/srt-rs?rev=b3880fa7bb9faadec6984914aaf037b394b64781#b3880fa7bb9faadec6984914aaf037b394b64781"
+source = "git+https://github.com/krsna1729/srt-rs?rev=569288e89392c1d1551576bc8428ca0254098eeb#569288e89392c1d1551576bc8428ca0254098eeb"
 dependencies = [
  "hmac 0.13.0",
  "sha1 0.11.0",
@@ -4428,7 +4428,7 @@ dependencies = [
 [[package]]
 name = "srt-proto"
 version = "0.1.0"
-source = "git+https://github.com/krsna1729/srt-rs?rev=b3880fa7bb9faadec6984914aaf037b394b64781#b3880fa7bb9faadec6984914aaf037b394b64781"
+source = "git+https://github.com/krsna1729/srt-rs?rev=569288e89392c1d1551576bc8428ca0254098eeb#569288e89392c1d1551576bc8428ca0254098eeb"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -4448,7 +4448,7 @@ dependencies = [
 [[package]]
 name = "srt-transport"
 version = "0.1.0"
-source = "git+https://github.com/krsna1729/srt-rs?rev=b3880fa7bb9faadec6984914aaf037b394b64781#b3880fa7bb9faadec6984914aaf037b394b64781"
+source = "git+https://github.com/krsna1729/srt-rs?rev=569288e89392c1d1551576bc8428ca0254098eeb#569288e89392c1d1551576bc8428ca0254098eeb"
 dependencies = [
  "bytes",
  "compio",

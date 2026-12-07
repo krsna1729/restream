@@ -12,6 +12,6 @@ workspace = true
 [dependencies]
 restream-sync = { path = "../restream-sync" }
 bytes = "1.12"
-srt_proto = { package = "srt-proto", git = "https://github.com/krsna1729/srt-rs", rev = "b3880fa7bb9faadec6984914aaf037b394b64781" }
-srt-transport = { git = "https://github.com/krsna1729/srt-rs", rev = "b3880fa7bb9faadec6984914aaf037b394b64781", features = ["compio"] }
+srt_proto = { package = "srt-proto", git = "https://github.com/krsna1729/srt-rs", rev = "569288e89392c1d1551576bc8428ca0254098eeb" }
+srt-transport = { git = "https://github.com/krsna1729/srt-rs", rev = "569288e89392c1d1551576bc8428ca0254098eeb", features = ["compio"] }
 percent-encoding = "2"
