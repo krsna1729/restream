@@ -82,7 +82,7 @@ impl ProtocolEngine for PipelineEngine<RingFeed> {
                     &feed.current_ring(),
                     first_sequence,
                     &units,
-                    &transport.target_ring,
+                    &mut transport.target_ring,
                     &transport.input_registration,
                 );
                 EngineProgress::Progress {

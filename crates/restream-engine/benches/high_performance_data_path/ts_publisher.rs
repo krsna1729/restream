@@ -21,7 +21,7 @@ fn bench_ts_publisher(c: &mut Criterion) {
         .build()
         .unwrap_or_else(|e| panic!("runtime: {e}"));
     let engine = std::sync::Arc::new(MediaEngine::new());
-    let (target, _lease) = runtime.block_on(async {
+    let (mut target, _lease) = runtime.block_on(async {
         let lease = engine
             .try_register_pipeline_input_attempt("bench", "bench-input", "bench-key", "hls", true)
             .await
@@ -48,11 +48,11 @@ fn bench_ts_publisher(c: &mut Criterion) {
                     SegmentPublisher::new(Container::Ts.demux(), IngestTimestamps::default());
                 for chunk in fixture.chunks(PUBLISH_CHUNK_BYTES) {
                     publisher
-                        .publish(&target, black_box(chunk))
+                        .publish(&mut target, black_box(chunk))
                         .await
                         .unwrap_or_else(|e| panic!("{e}"));
                 }
-                publisher.flush(&target);
+                publisher.flush(&mut target);
             });
         });
     });

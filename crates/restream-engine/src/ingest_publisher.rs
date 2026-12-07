@@ -349,7 +349,7 @@ impl SegmentPublisher {
     /// one, or a pull stopped following its audio), what waited only for
     /// them leaves now rather than with the next segment, which may never
     /// come.
-    pub fn interleave(&mut self, renditions: usize, window: Duration, target: &PublishTarget) {
+    pub fn interleave(&mut self, renditions: usize, window: Duration, target: &mut PublishTarget) {
         let expected = renditions.max(1);
         let shrank = expected < self.expected;
         self.expected = expected;
@@ -374,7 +374,7 @@ impl SegmentPublisher {
     /// Demux one chunk, forward the packets it completes, count it, yield.
     pub async fn publish(
         &mut self,
-        target: &PublishTarget,
+        target: &mut PublishTarget,
         chunk: &[u8],
     ) -> Result<(), MediaRejection> {
         self.demux().feed(chunk)?;
@@ -409,7 +409,7 @@ impl SegmentPublisher {
     }
 
     /// The current object ended: forward what its last bytes completed.
-    pub fn end_object(&mut self, target: &PublishTarget) -> Result<(), MediaRejection> {
+    pub fn end_object(&mut self, target: &mut PublishTarget) -> Result<(), MediaRejection> {
         self.demux().end_object()?;
         self.forward(target);
         Ok(())
@@ -436,7 +436,7 @@ impl SegmentPublisher {
 
     /// End of the stream: forward the PES each stream still holds, and
     /// every packet that waited for another rendition.
-    pub fn flush(&mut self, target: &PublishTarget) {
+    pub fn flush(&mut self, target: &mut PublishTarget) {
         let current = self.current;
         for rendition in 0..self.renditions.len() {
             self.current = rendition;
@@ -449,7 +449,7 @@ impl SegmentPublisher {
         }
     }
 
-    fn flush_current(&mut self, target: &PublishTarget) {
+    fn flush_current(&mut self, target: &mut PublishTarget) {
         self.demux().flush();
         self.forward(target);
     }
@@ -483,7 +483,7 @@ impl SegmentPublisher {
     /// timestamps right after the last forwarded ones. A container whose
     /// fragments are anchored by their own `tfdt` keeps its init and needs no
     /// other reset.
-    pub fn reanchor(&mut self, target: &PublishTarget, kind: DiscontinuityKind) {
+    pub fn reanchor(&mut self, target: &mut PublishTarget, kind: DiscontinuityKind) {
         self.flush_current(target);
         self.demux().discontinuity();
         match kind {
@@ -598,7 +598,7 @@ impl SegmentPublisher {
         record_probe(target, probe).await;
     }
 
-    fn forward(&mut self, target: &PublishTarget) {
+    fn forward(&mut self, target: &mut PublishTarget) {
         let current = self.current;
         let Some(rendition) = self.renditions.get_mut(current) else {
             return;
@@ -715,7 +715,7 @@ impl SegmentPublisher {
         }
     }
 
-    fn forward_batch(&mut self, target: &PublishTarget) {
+    fn forward_batch(&mut self, target: &mut PublishTarget) {
         if self.packets.is_empty() {
             return;
         }
@@ -742,10 +742,14 @@ impl SegmentPublisher {
             self.packets.clear();
             return;
         };
-        if lease.activated()
-            && let Some(first_keyframe) = first_keyframe
-        {
-            self.packets.drain(..first_keyframe);
+        if lease.activated() {
+            // Another selected producer may have resized the shared ring
+            // while this source was standby: publish into the ring that
+            // superseded the one this target opened with, not the sealed one.
+            RingBuffer::follow_to_current(&mut target.ring);
+            if let Some(first_keyframe) = first_keyframe {
+                self.packets.drain(..first_keyframe);
+            }
         }
         // Only the activation batch's first packet re-anchors the offset;
         // the rest keep their spacing from it.

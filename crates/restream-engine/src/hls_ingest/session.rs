@@ -164,7 +164,7 @@ pub(super) async fn run(
         .open_publish_target(context.pipeline_id, context.registration, context.ring)
         .await
     {
-        Ok(target) => {
+        Ok(mut target) => {
             let mut state = Publishing {
                 outbox: Outbox::default(),
                 outbox_limit,
@@ -177,7 +177,7 @@ pub(super) async fn run(
             };
             drive(
                 &mut session,
-                &target,
+                &mut target,
                 &cancel,
                 &mut objects,
                 &mut state,
@@ -255,7 +255,7 @@ struct Publishing {
 
 async fn drive(
     session: &mut Session,
-    target: &PublishTarget,
+    target: &mut PublishTarget,
     cancel: &CancellationToken,
     objects: &mut mpsc::Receiver<HlsObject>,
     state: &mut Publishing,
@@ -385,7 +385,7 @@ struct ReleaseFailure {
 /// caller drops that segment and keeps the session.
 async fn publish_next_chunk(
     state: &mut Publishing,
-    target: &PublishTarget,
+    target: &mut PublishTarget,
 ) -> Result<(), ReleaseFailure> {
     let Publishing {
         outbox,
