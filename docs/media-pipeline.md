@@ -169,6 +169,9 @@ The diagram shows the gate states during a promotion.
 7. An RTMP promotion replays the cached FLV sequence headers ahead of the
    GOP and records the video header's parameter sets on the ring, as the
    active path does for each sequence header it forwards.
+8. Recirculation restores the promoted input's video configuration before
+   publishing its replay, even when the upstream configuration has not
+   changed since that input was last selected.
 
 `tests/input_selection_loom.rs` models writer exclusion and one replay
 activation.

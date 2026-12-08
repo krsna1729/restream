@@ -77,17 +77,27 @@ impl RecirculationInputPublisher {
             let Some(lease) = registration.gate.try_enter(replay_boundary) else {
                 return RecirculationPublishOutcome::default();
             };
-            // Another selected producer may have resized the target ring
-            // while this input was standby: replay into its successor.
-            RingBuffer::follow_to_current(ring);
             *packets = self.standby_gop.take_replay();
             (lease, false)
         };
 
+        let activated = lease.activated();
+        if activated || !sequenced {
+            // Another selected producer may have resized the target ring
+            // or changed its video configuration while this input was standby.
+            RingBuffer::follow_to_current(ring);
+            if activated {
+                self.video_config.copy_latest_for_replay(source, ring);
+            } else {
+                self.video_config
+                    .follow(source, last_sequence, ring, &mut self.pending);
+            }
+        }
+
         for (index, packet) in packets.iter_mut().enumerate() {
             self.timestamp_mapper.map_packet(
                 packet,
-                lease.activated() && index == 0,
+                activated && index == 0,
                 &registration.last_forwarded_dts,
             );
         }
@@ -96,11 +106,6 @@ impl RecirculationInputPublisher {
         }
         let bytes = packets.iter().map(|packet| packet.payload.len()).sum();
         let units = packets.len();
-        if !sequenced {
-            // The replay is the source's newest GOP: its latest configuration.
-            self.video_config
-                .follow(source, last_sequence, ring, &mut self.pending);
-        }
         for (index, packet) in packets.drain(..).enumerate() {
             if sequenced && packet.media_type == MediaType::Video {
                 self.video_config
@@ -350,5 +355,81 @@ mod tests {
             "nothing reached the sealed ring"
         );
         assert_eq!(resized.get_write_idx(), 3);
+    }
+
+    #[test]
+    fn recirculation_failback_restores_parameter_sets_on_the_resized_ring() {
+        let a_sets = [0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce];
+        let b_sets = [0, 0, 0, 1, 0x67, 0x64, 0, 0, 0, 1, 0x68, 0xef];
+        let a_source = RingBuffer::new(16);
+        let b_source = RingBuffer::new(16);
+        a_source.set_video_parameter_sets(a_sets.to_vec());
+        b_source.set_video_parameter_sets(b_sets.to_vec());
+        let keyframe = |dts| MediaPacket {
+            media_type: MediaType::Video,
+            format: PayloadFormat::Flv,
+            is_keyframe: true,
+            track_index: 0,
+            pts: dts,
+            dts,
+            payload: Bytes::from_static(&[0x17, 1, 0, 0, 0, 0, 0, 0, 1, 0x65]),
+        };
+        a_source.push(keyframe(0));
+        b_source.push(keyframe(0));
+
+        let mut a_target = Arc::new(RingBuffer::new(16));
+        let mut b_target = a_target.clone();
+        let a = registration(Arc::new(InputPacketGate::active()), i64::MIN);
+        let b = registration(Arc::new(InputPacketGate::standby()), i64::MIN);
+        let mut a_publisher = RecirculationInputPublisher::default();
+        let mut b_publisher = RecirculationInputPublisher::default();
+        a_publisher.publish(
+            &a_source,
+            0,
+            &[a_source.read_at(0).unwrap()],
+            &mut a_target,
+            &a,
+        );
+        a.gate.demote();
+        b.gate.arm_for_promotion();
+        b_publisher.publish(
+            &b_source,
+            0,
+            &[b_source.read_at(0).unwrap()],
+            &mut b_target,
+            &b,
+        );
+
+        let failback_sequence = b_target.get_write_idx();
+        let resized = Arc::new(RingBuffer::new_continuing(64, failback_sequence));
+        resized.seed_readable_tail_from(&b_target);
+        b_target.seal_and_forward(resized.clone());
+        assert_eq!(
+            resized.video_parameter_sets().as_deref(),
+            Some(b_sets.as_slice())
+        );
+
+        b.gate.demote();
+        a.gate.arm_for_promotion();
+        a_source.push(keyframe(40));
+        a_publisher.publish(
+            &a_source,
+            1,
+            &[a_source.read_at(1).unwrap()],
+            &mut a_target,
+            &a,
+        );
+
+        let config_at = |sequence| {
+            resized
+                .track_config_at(sequence, MediaType::Video, 0)
+                .unwrap()
+                .unwrap()
+        };
+        let promoted = config_at(failback_sequence);
+        let previous = config_at(failback_sequence - 1);
+        assert_eq!(promoted.bytes.as_ref(), a_sets);
+        assert_eq!(previous.bytes.as_ref(), b_sets);
+        assert!(promoted.generation > previous.generation);
     }
 }
