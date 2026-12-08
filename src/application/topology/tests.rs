@@ -395,6 +395,38 @@ fn a_deadline_makes_a_pass_due_only_once_it_is_reached() {
 }
 
 #[test]
+fn repeated_event_drops_replace_only_the_fallback_deadline() {
+    let requests = ReconcileRequests::new();
+    let first = Instant::now();
+    let next = first + Duration::from_secs(1);
+    let grace = Duration::from_secs(5);
+    let retry = first + Duration::from_secs(3);
+    let real_grace_end = first + Duration::from_secs(10);
+
+    requests.wake_after_event_drop(first, grace);
+    assert!(requests.take_due(first));
+    let obsolete_fallback = requests.next_deadline().unwrap();
+
+    requests.wake_at(retry);
+    requests.wake_at(real_grace_end);
+    requests.wake_after_event_drop(next, grace);
+    assert!(requests.take_due(next));
+    assert_eq!(requests.next_deadline(), Some(retry));
+    assert!(requests.take_due(retry));
+    assert!(!requests.take_due(obsolete_fallback));
+
+    let quiet_fallback = obsolete_fallback + (next - first);
+    assert_eq!(requests.next_deadline(), Some(quiet_fallback));
+    assert!(
+        requests.take_due(quiet_fallback),
+        "last loss gets a grace pass"
+    );
+    assert!(!requests.take_due(quiet_fallback));
+    assert_eq!(requests.next_deadline(), Some(real_grace_end));
+    assert!(requests.take_due(real_grace_end));
+}
+
+#[test]
 fn lifecycle_events_request_the_passes_their_effects_need() {
     use restream_engine::events::EventKind;
     let grace = std::time::Duration::from_secs(5);

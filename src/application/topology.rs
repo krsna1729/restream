@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 use tracing::{info, warn};
@@ -30,8 +30,19 @@ use restream_engine::engine::MediaEngine;
 pub struct ReconcileRequests {
     wake: Notify,
     dirty: AtomicBool,
-    deadlines: Mutex<BTreeSet<Instant>>,
+    deadlines: Mutex<ReconcileDeadlines>,
     dirty_selections: Mutex<HashSet<String>>,
+}
+
+#[derive(Default)]
+struct ReconcileDeadlines {
+    scheduled: BTreeSet<Instant>,
+    event_drop: Option<Instant>,
+}
+
+fn ingest_grace_deadline(observed_at: Instant, grace: Duration) -> Instant {
+    // The grace check is `elapsed < grace`; pass just after it ends.
+    observed_at + grace + Duration::from_millis(10)
 }
 
 impl ReconcileRequests {
@@ -48,17 +59,25 @@ impl ReconcileRequests {
 
     /// Run an output pass at `at` (or right away if it is past).
     pub fn wake_at(&self, at: Instant) {
-        restream_sync::lock::lock(&self.deadlines).insert(at);
+        restream_sync::lock::lock(&self.deadlines)
+            .scheduled
+            .insert(at);
         // The loop recomputes its sleep with the new deadline.
         self.wake.notify_one();
     }
 
     /// A disconnect can change the result now and again when grace ends.
-    /// Also used when a dropped event could have been a disconnect.
-    pub(crate) fn wake_for_ingest_disconnect(&self, grace: std::time::Duration) {
+    fn wake_for_ingest_disconnect(&self, grace: Duration) {
         self.wake();
-        // The grace check is `elapsed < grace`; pass just after it ends.
-        self.wake_at(Instant::now() + grace + std::time::Duration::from_millis(10));
+        self.wake_at(ingest_grace_deadline(Instant::now(), grace));
+    }
+
+    /// Reread current state now for each observed loss. Keep one fallback
+    /// pass after the last loss's grace in case a disconnect was dropped.
+    pub(crate) fn wake_after_event_drop(&self, observed_at: Instant, grace: Duration) {
+        let deadline = ingest_grace_deadline(observed_at, grace);
+        restream_sync::lock::lock(&self.deadlines).event_drop = Some(deadline);
+        self.wake();
     }
 
     /// Whether an output pass is due at `now`: consumes the dirty flag and
@@ -66,14 +85,22 @@ impl ReconcileRequests {
     pub fn take_due(&self, now: Instant) -> bool {
         let dirty = self.dirty.swap(false, Ordering::AcqRel);
         let mut deadlines = restream_sync::lock::lock(&self.deadlines);
-        let before = deadlines.len();
-        deadlines.retain(|at| *at > now);
-        dirty || deadlines.len() != before
+        let drop_due = deadlines.event_drop.take_if(|at| *at <= now).is_some();
+        let before = deadlines.scheduled.len();
+        deadlines.scheduled.retain(|at| *at > now);
+        dirty || drop_due || deadlines.scheduled.len() != before
     }
 
     /// The earliest pending deadline.
     pub fn next_deadline(&self) -> Option<Instant> {
-        restream_sync::lock::lock(&self.deadlines).first().copied()
+        let deadlines = restream_sync::lock::lock(&self.deadlines);
+        deadlines
+            .scheduled
+            .first()
+            .copied()
+            .into_iter()
+            .chain(deadlines.event_drop)
+            .min()
     }
 
     /// The pipeline's persisted input selection changed: the next pass makes
@@ -112,7 +139,7 @@ impl ReconcileRequests {
 pub fn request_pass_for_event(
     requests: &ReconcileRequests,
     event: &restream_engine::events::EventKind,
-    ingest_disconnect_grace: std::time::Duration,
+    ingest_disconnect_grace: Duration,
 ) {
     use restream_engine::events::EventKind;
     match event {
