@@ -12,6 +12,15 @@ pub struct VideoConfigFollower {
 }
 
 impl VideoConfigFollower {
+    /// Before replay into a target another publisher may have used, copy
+    /// the latest source configuration even if its generation is unchanged.
+    pub fn copy_latest_for_replay(&mut self, source: &RingBuffer, target: &RingBuffer) {
+        if let Some(config) = source.video_config() {
+            target.set_video_parameter_sets(config.bytes.to_vec());
+            self.generation = config.generation;
+        }
+    }
+
     /// Call before queueing the source's video packet published at
     /// `sequence` for the target. When its configuration generation differs
     /// from the one last copied, `pending` (the packets queued ahead of it)
