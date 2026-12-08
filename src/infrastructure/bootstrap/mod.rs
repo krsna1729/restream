@@ -537,7 +537,7 @@ async fn consume_runtime_events(
             }
             () = missed.as_mut() => {
                 missed.set(event_missed.notified());
-                requests.wake_for_ingest_disconnect(disconnect_grace);
+                requests.wake_after_event_drop(std::time::Instant::now(), disconnect_grace);
                 runtime_state.mark_changed();
             }
         }
