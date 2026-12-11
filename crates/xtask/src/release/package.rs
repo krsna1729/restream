@@ -69,13 +69,7 @@ pub(crate) fn package_binaries(version: &str) -> WorkflowResult {
             .into());
         }
     }
-    if !crate::workflow::nonempty(&sbom) {
-        return Err(format!(
-            "package-binaries: expected release SBOM is missing: {}",
-            sbom.display()
-        )
-        .into());
-    }
+    check_sbom(&sbom)?;
     let temp = crate::workflow::TempDir::new("restream-xtask")?;
     for role in ROLES {
         let name = package_name(role, version, &arch);
@@ -250,6 +244,37 @@ fn save_image(image: &str, archive: &Path) -> WorkflowResult {
     Ok(())
 }
 
+/// The release workflow attests this SBOM with `actions/attest-sbom`, which
+/// accepts CycloneDX only when `bomFormat`, `specVersion` and `serialNumber`
+/// are all present. Checking here lets a dry-run catch what the tag run would
+/// otherwise reject after the image is already pushed.
+fn check_sbom(path: &Path) -> WorkflowResult {
+    let bytes = fs::read(path).map_err(|error| {
+        format!(
+            "package-binaries: expected release SBOM is missing: {}: {error}",
+            path.display()
+        )
+    })?;
+    let missing = sbom_missing_fields(&bytes);
+    if !missing.is_empty() {
+        return Err(format!(
+            "package-binaries: release SBOM {} is not attestable CycloneDX JSON; missing or empty: {}",
+            path.display(),
+            missing.join(", ")
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn sbom_missing_fields(bytes: &[u8]) -> Vec<&'static str> {
+    let document: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_default();
+    ["bomFormat", "specVersion", "serialNumber"]
+        .into_iter()
+        .filter(|field| document[*field].as_str().is_none_or(str::is_empty))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,5 +302,18 @@ mod tests {
             ["restream"]
         );
         assert_eq!(ROLES[2].binary, "test_harness");
+    }
+
+    #[test]
+    fn sbom_check_requires_the_fields_attestation_detects() {
+        let complete = br#"{"bomFormat":"CycloneDX","specVersion":"1.5","serialNumber":"urn:uuid:3e671687-395b-41f5-a30f-a58921a69b79","version":1}"#;
+        assert!(sbom_missing_fields(complete).is_empty());
+        let unserialized =
+            br#"{"components":[],"bomFormat":"CycloneDX","specVersion":"1.5","version":1}"#;
+        assert_eq!(sbom_missing_fields(unserialized), ["serialNumber"]);
+        assert_eq!(
+            sbom_missing_fields(b"not json"),
+            ["bomFormat", "specVersion", "serialNumber"]
+        );
     }
 }

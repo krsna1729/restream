@@ -25,6 +25,36 @@ fn c_string(pointer: *const c_char) -> String {
         .into_owned()
 }
 
+/// The BOM's `serialNumber`: a version-4-shaped UUID URN derived from the
+/// build identity, so one build always describes itself with the same serial
+/// while different builds never share one. CycloneDX consumers, including the
+/// release SBOM attestation, reject a BOM without it.
+fn sbom_serial_number() -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(env!("CARGO_PKG_VERSION"))
+        .chain_update([0])
+        .chain_update(env!("GIT_COMMIT_HASH"))
+        .chain_update([0])
+        .chain_update(env!("RESTREAM_RUSTC_HOST"))
+        .chain_update([0])
+        .chain_update(env!("RESTREAM_BUILD_TIMESTAMP"))
+        .finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "urn:uuid:{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
 fn license(expression: &str) -> Value {
     json!([{ "expression": expression }])
 }
@@ -283,6 +313,7 @@ pub fn status_and_sbom(bonding_available: bool) -> (Value, Value) {
     let sbom = json!({
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
+        "serialNumber": sbom_serial_number(),
         "version": 1,
         "metadata": {
             "timestamp": env!("RESTREAM_BUILD_TIMESTAMP"),
@@ -400,6 +431,30 @@ mod tests {
                         .and_then(|name| name.as_str())
                         == Some("restream:sqliteSourceId"))))),
             "runtime SBOM should expose the linked SQLite source id"
+        );
+        let serial = sbom["serialNumber"]
+            .as_str()
+            .expect("CycloneDX consumers require serialNumber");
+        let uuid = serial.strip_prefix("urn:uuid:").expect("urn:uuid serial");
+        let groups: Vec<&str> = uuid.split('-').collect();
+        assert_eq!(
+            groups.iter().map(|group| group.len()).collect::<Vec<_>>(),
+            [8, 4, 4, 4, 12],
+            "{serial}"
+        );
+        assert!(
+            uuid.bytes()
+                .all(|b| b == b'-' || (b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        );
+        // CycloneDX 1.5 schema: version nibble 1-5, RFC 4122 variant.
+        assert!(groups[2].starts_with('4'), "{serial}");
+        assert!(
+            matches!(groups[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'),
+            "{serial}"
+        );
+        assert_eq!(
+            status_and_sbom(false).1["serialNumber"],
+            sbom["serialNumber"]
         );
     }
 }
