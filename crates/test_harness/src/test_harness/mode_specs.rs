@@ -1,6 +1,6 @@
 //! Harness mode metadata and command lookup helpers.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use serde_json::Value;
@@ -20,18 +20,43 @@ pub(crate) struct HarnessModeSpec {
     pub(crate) suite_order: Option<u64>,
 }
 
-pub(crate) fn harness_catalog_root() -> PathBuf {
-    std::env::var_os("HARNESS_CATALOG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test/harness"))
+/// Catalog root: `HARNESS_CATALOG_DIR`, else `./test/harness`, else the
+/// checkout the harness was compiled in. A shipped binary must not depend on
+/// the build host's path, so that one is only the last candidate.
+pub(crate) fn harness_catalog_root() -> Result<PathBuf, String> {
+    resolve_catalog_root(
+        std::env::var_os("HARNESS_CATALOG_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from),
+        std::env::current_dir().ok(),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/harness"),
+    )
+}
+
+fn resolve_catalog_root(
+    env: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    built: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(root) = env {
+        return Ok(root);
+    }
+    cwd.map(|cwd| cwd.join("test/harness"))
+        .into_iter()
+        .chain(std::iter::once(built.to_path_buf()))
+        .find(|root| root.join("catalog.json").is_file())
+        .ok_or_else(|| {
+            "harness catalog not found in ./test/harness; run from a restream checkout or set HARNESS_CATALOG_DIR".to_string()
+        })
 }
 
 static BUILTIN_MODE_SPECS_FROM_CATALOG: OnceLock<Vec<HarnessModeSpec>> = OnceLock::new();
 
 fn builtin_mode_specs() -> &'static [HarnessModeSpec] {
     BUILTIN_MODE_SPECS_FROM_CATALOG.get_or_init(|| {
-        let catalog = HarnessCatalog::load(&harness_catalog_root())
-            .expect("test/harness catalog should load");
+        let catalog = harness_catalog_root()
+            .and_then(|root| HarnessCatalog::load(&root))
+            .unwrap_or_else(|error| panic!("harness catalog should load: {error}"));
         let index = catalog
             .mode_index()
             .expect("test/harness modes.json should index cleanly");
@@ -173,4 +198,25 @@ pub(crate) fn suite_modes_require_bench_profile(raw: &[String]) -> Result<bool, 
         || modes
             .iter()
             .any(|mode| measurement_mode_requires_bench_profile(mode)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_root_resolves_from_current_checkout_when_build_path_is_gone() {
+        let checkout = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let gone = Path::new("/nonexistent/build/host/restream/test/harness");
+        assert_eq!(
+            resolve_catalog_root(None, Some(checkout.clone()), gone).unwrap(),
+            checkout.join("test/harness")
+        );
+        let error = resolve_catalog_root(None, Some(std::env::temp_dir()), gone).unwrap_err();
+        assert!(error.contains("HARNESS_CATALOG_DIR"), "{error}");
+        assert_eq!(
+            resolve_catalog_root(Some("/override".into()), None, gone).unwrap(),
+            PathBuf::from("/override")
+        );
+    }
 }

@@ -112,22 +112,36 @@ pub const REQUIRED_CHECKED_IN_FIXTURES: &[&str] = &[
     "test/fixtures/tls/mediamtx-rtmps-key.pem",
 ];
 
-fn repo_root() -> PathBuf {
-    // This source is also included by leaf-crate tests. Locate the shared
-    // source rather than a fixture, so missing fixtures still report paths
-    // relative to the repository even when the fixture directory is absent.
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .find(|root| {
-            root.join("crates/restream-engine/src/test_fixtures/paths.rs")
-                .is_file()
+const REPO_MARKER: &str = "crates/restream-engine/src/test_fixtures/paths.rs";
+
+/// Repository root for checked-in fixtures: a nonempty `RESTREAM_REPO_ROOT`,
+/// else the first checkout above the current directory, else the checkout
+/// this crate was compiled in. A shipped binary must not depend on the
+/// build host's path, so that one is only the last candidate.
+fn repo_root() -> Result<PathBuf, String> {
+    let env = std::env::var_os("RESTREAM_REPO_ROOT").filter(|root| !root.is_empty());
+    let cwd = std::env::current_dir().ok();
+    let starts = [cwd.as_deref(), Some(Path::new(env!("CARGO_MANIFEST_DIR")))];
+    find_repo_root(env.map(PathBuf::from), &starts)
+}
+
+fn find_repo_root(env: Option<PathBuf>, starts: &[Option<&Path>]) -> Result<PathBuf, String> {
+    if let Some(root) = env {
+        return Ok(root);
+    }
+    starts
+        .iter()
+        .flatten()
+        .flat_map(|start| start.ancestors())
+        .find(|root| root.join(REPO_MARKER).is_file())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            "restream checkout not found for checked-in fixtures; run from the checkout or set RESTREAM_REPO_ROOT".to_string()
         })
-        .expect("canonical fixture path source must be inside the repository")
-        .to_path_buf()
 }
 
 pub fn checked_in_fixture(relative_path: &str) -> Result<PathBuf, String> {
-    let path = repo_root().join(relative_path);
+    let path = repo_root()?.join(relative_path);
     if path.is_file() {
         Ok(path)
     } else {
@@ -217,7 +231,7 @@ mod tests {
         let fixture = canonical_h264_ts_fixture().expect("canonical H.264 fixture");
         assert!(fixture.is_absolute());
         let relative = fixture
-            .strip_prefix(repo_root())
+            .strip_prefix(repo_root().unwrap())
             .expect("fixture must be relative to the repository")
             .to_str()
             .expect("fixture paths are UTF-8");
@@ -232,8 +246,27 @@ mod tests {
             error,
             format!(
                 "required checked-in fixture missing at {}; restore it from git",
-                repo_root().join(relative).display()
+                repo_root().unwrap().join(relative).display()
             )
+        );
+    }
+
+    #[test]
+    fn repo_root_prefers_current_checkout_over_build_path() {
+        let checkout = std::env::temp_dir().join(format!("restream-root-{}", std::process::id()));
+        let marker = checkout.join(REPO_MARKER);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, "").unwrap();
+        let nested = checkout.join("test");
+        let gone = Path::new("/nonexistent/build/host/restream/crates/restream-engine");
+        let found = find_repo_root(None, &[Some(&nested), Some(gone)]);
+        let missing = find_repo_root(None, &[Some(gone)]);
+        std::fs::remove_dir_all(&checkout).unwrap();
+        assert_eq!(found.unwrap(), checkout);
+        assert!(missing.unwrap_err().contains("RESTREAM_REPO_ROOT"));
+        assert_eq!(
+            find_repo_root(Some(PathBuf::from("/override")), &[Some(gone)]).unwrap(),
+            PathBuf::from("/override")
         );
     }
 }
