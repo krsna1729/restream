@@ -12,7 +12,8 @@ use crate::catalog::{AppResult, HarnessCatalog};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CatalogCli {
-    root: PathBuf,
+    /// Explicit `--root`; otherwise resolved by `harness_catalog_root`.
+    root: Option<PathBuf>,
     json: bool,
     command: String,
     args: Vec<String>,
@@ -40,7 +41,7 @@ pub(crate) fn run_catalog_cli(raw: &[String]) -> AppResult<()> {
             Ok(())
         }
         "self-check" => {
-            let catalog = HarnessCatalog::load(&cli.root)?;
+            let catalog = HarnessCatalog::load(&cli.catalog_root()?)?;
             catalog.self_check()?;
             println!(
                 "{}",
@@ -54,7 +55,7 @@ pub(crate) fn run_catalog_cli(raw: &[String]) -> AppResult<()> {
             Ok(())
         }
         "list-modes" => {
-            let catalog = HarnessCatalog::load(&cli.root)?;
+            let catalog = HarnessCatalog::load(&cli.catalog_root()?)?;
             catalog.self_check()?;
             let modes = catalog.list_modes()?;
             if cli.json {
@@ -66,7 +67,7 @@ pub(crate) fn run_catalog_cli(raw: &[String]) -> AppResult<()> {
         }
         "resolve" => {
             let mode = required_catalog_arg(&cli, "catalog resolve <mode>")?;
-            let catalog = HarnessCatalog::load(&cli.root)?;
+            let catalog = HarnessCatalog::load(&cli.catalog_root()?)?;
             catalog.self_check()?;
             let resolved = catalog.resolve_mode(mode)?;
             println!("{}", serde_json::to_string_pretty(&resolved).unwrap());
@@ -74,7 +75,7 @@ pub(crate) fn run_catalog_cli(raw: &[String]) -> AppResult<()> {
         }
         "plan" => {
             let mode = required_catalog_arg(&cli, "catalog plan <mode>")?;
-            let catalog = HarnessCatalog::load(&cli.root)?;
+            let catalog = HarnessCatalog::load(&cli.catalog_root()?)?;
             catalog.self_check()?;
             let plan = catalog.plan_mode(mode)?;
             println!("{}", serde_json::to_string_pretty(&plan).unwrap());
@@ -87,9 +88,7 @@ pub(crate) fn run_catalog_cli(raw: &[String]) -> AppResult<()> {
 }
 
 fn parse_catalog_cli(raw: &[String]) -> AppResult<CatalogCli> {
-    let mut root = std::env::var_os("HARNESS_CATALOG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("test/harness"));
+    let mut root = None;
     let mut json = false;
     let mut positionals = Vec::new();
 
@@ -101,12 +100,12 @@ fn parse_catalog_cli(raw: &[String]) -> AppResult<CatalogCli> {
                 let value = raw
                     .get(i)
                     .ok_or("--root requires a path argument".to_string())?;
-                root = PathBuf::from(value);
+                root = Some(PathBuf::from(value));
             }
             "--json" => json = true,
             "-h" | "--help" => positionals.push("help".to_string()),
             item if item.starts_with("--root=") => {
-                root = PathBuf::from(item.trim_start_matches("--root="));
+                root = Some(PathBuf::from(item.trim_start_matches("--root=")));
             }
             item => positionals.push(item.to_string()),
         }
@@ -125,6 +124,14 @@ fn parse_catalog_cli(raw: &[String]) -> AppResult<CatalogCli> {
         command,
         args,
     })
+}
+
+impl CatalogCli {
+    fn catalog_root(&self) -> AppResult<PathBuf> {
+        self.root
+            .clone()
+            .map_or_else(crate::mode_specs::harness_catalog_root, Ok)
+    }
 }
 
 fn required_catalog_arg<'a>(cli: &'a CatalogCli, usage: &str) -> AppResult<&'a str> {
@@ -146,7 +153,7 @@ Usage:
   test_harness catalog selection suite [suite options]
 
 Environment:
-  HARNESS_CATALOG_DIR  Defaults the manifest root, usually test/harness.
+  HARNESS_CATALOG_DIR  Manifest root when --root is absent; else ./test/harness.
 
 Notes:
   - `plan` is manifest execution planning, not FFmpeg/API execution.
@@ -200,7 +207,7 @@ mod tests {
     fn catalog_cli_defaults_to_help_without_live_runner_side_effects() {
         let cli = parse_catalog_cli(&[]).expect("parse default catalog cli");
         assert_eq!(cli.command, "help");
-        assert_eq!(cli.root, PathBuf::from("test/harness"));
+        assert_eq!(cli.root, None);
     }
 
     #[test]
@@ -213,7 +220,7 @@ mod tests {
             "mixed.matrix",
         ]))
         .expect("parse catalog cli");
-        assert_eq!(cli.root, PathBuf::from("custom/harness"));
+        assert_eq!(cli.root, Some(PathBuf::from("custom/harness")));
         assert!(cli.json);
         assert_eq!(cli.command, "resolve");
         assert_eq!(cli.args, vec!["mixed.matrix"]);
