@@ -76,17 +76,27 @@ fn local_due_diligence(args: &[&str]) -> WorkflowResult {
         checked(support::xtask()?.arg(gate))?;
     }
     if skip {
+        // Container smoke in the evidence step runs target/bench/test_harness,
+        // which the skipped suite would otherwise have built.
         println!("local-due-diligence: skipping full live harness by request");
+        checked(support::xtask()?.arg("build-bench"))?;
+    } else {
+        checked(
+            support::xtask()?
+                .args([
+                    "harness",
+                    "suite",
+                    "--",
+                    "--run-id",
+                    &run_id,
+                    "--continue-on-fail",
+                ])
+                .env(
+                    "BENCH_BUILD",
+                    crate::workflow::env_or("BENCH_BUILD", "if-needed"),
+                ),
+        )?;
     }
-    let mut step = support::xtask()?;
-    step.args(harness_step(skip, &run_id));
-    if !skip {
-        step.env(
-            "BENCH_BUILD",
-            crate::workflow::env_or("BENCH_BUILD", "if-needed"),
-        );
-    }
-    checked(&mut step)?;
     crate::release::package_binaries(version)?;
     evidence::run(&[&archive, &sbom, &bundle])?;
     let sha = output(Command::new("git").args(["rev-parse", "HEAD"]))?;
@@ -95,24 +105,6 @@ fn local_due_diligence(args: &[&str]) -> WorkflowResult {
         String::from_utf8_lossy(&sha.stdout).trim()
     );
     Ok(())
-}
-
-/// The xtask step that stands in for the live harness. Container smoke later
-/// runs `target/bench/test_harness`, so a skipped suite must still build it
-/// through the canonical `build-bench` path.
-fn harness_step(skip: bool, run_id: &str) -> Vec<&str> {
-    if skip {
-        vec!["build-bench"]
-    } else {
-        vec![
-            "harness",
-            "suite",
-            "--",
-            "--run-id",
-            run_id,
-            "--continue-on-fail",
-        ]
-    }
 }
 
 #[cfg(test)]
@@ -130,11 +122,5 @@ mod tests {
         );
         assert_eq!(local_options(&["v1"]).unwrap(), Some(("v1", false)));
         assert_eq!(local_options(&["--help"]).unwrap(), None);
-    }
-
-    #[test]
-    fn skipped_harness_still_builds_the_bench_binaries_smoke_needs() {
-        assert_eq!(harness_step(true, "r"), ["build-bench"]);
-        assert_eq!(harness_step(false, "r")[..2], ["harness", "suite"]);
     }
 }
