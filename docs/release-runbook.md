@@ -48,7 +48,9 @@ flowchart TD
 runs, in order:
 
 1. format, frontend, API contract, test hygiene and fixture discipline;
-2. the full live harness suite, unless `--skip-harness` is given;
+2. the full live harness suite, unless `--skip-harness` is given, in which
+   case `cargo xtask build-bench` still builds the `target/bench/` binaries
+   that container smoke runs;
 3. packaging of every supported Linux binary;
 4. release evidence, packaged-frontend smoke and container runtime smoke.
 

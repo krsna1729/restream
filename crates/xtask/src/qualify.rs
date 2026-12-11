@@ -76,7 +76,10 @@ fn local_due_diligence(args: &[&str]) -> WorkflowResult {
         checked(support::xtask()?.arg(gate))?;
     }
     if skip {
+        // Container smoke in the evidence step runs target/bench/test_harness,
+        // which the skipped suite would otherwise have built.
         println!("local-due-diligence: skipping full live harness by request");
+        checked(support::xtask()?.arg("build-bench"))?;
     } else {
         checked(
             support::xtask()?
