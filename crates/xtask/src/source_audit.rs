@@ -74,7 +74,7 @@ const ENV_VAR_OWNERS: &[&str] = &[
     "crates/restream-mcp/src/main.rs",
     "tests/",
     "benches/",
-    "test_fixtures.rs",
+    "crates/restream-engine/src/test_fixtures",
 ];
 
 const API_STAGE_STARTS: &[&str] = &[
