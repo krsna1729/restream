@@ -35,6 +35,12 @@ Verify `target/qual-release/COMMIT` against the revision under test. Setting
 both binary paths and `BENCH_BUILD=never` prevents the wrapper from building
 a different profile immediately before the measurement.
 
+To qualify one SRT shard past its production admission ceiling, build the
+qualification binaries with
+`RESTREAM_BENCH_FEATURES=restream-engine/srt-shard-bench`. At run time set
+`RESTREAM_BENCH_SRT_SHARDS=1` and `RESTREAM_BENCH_SRT_ADMISSION=0`.
+Use these settings only for a qualification run, not a deployment.
+
 Use the wrapper without overrides for an inner-loop run with canonical
 `target/bench/` binaries. `--no-netns` is for hosts that cannot create the
 harness's private network namespace. Do not run concurrent sweeps, builds
