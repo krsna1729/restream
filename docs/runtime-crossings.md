@@ -135,7 +135,10 @@ second Owner lifted the per-Owner ceiling about 20%, not 2×, so
 One SRT shard (one 4 Mbit/s feed, delivery-checked) delivered every output up
 to 64 at 19–51% busy and began losing outputs at 96 (62% busy). This sets the
 SRT cold prior (64 outputs per shard) and the 60% admission ceiling in
-`crates/restream-engine/src/egress/sizing.rs`. Cross-host qualification is open.
+`crates/restream-engine/src/egress/sizing.rs`. A second-host 4 Mbit/s loopback
+check delivered all 64 outputs just below 60% shard CPU. It also delivered
+all 96, but above that ceiling. Sender pressure and retransmissions mean
+this is delivery evidence, not a loss-free baseline. The defaults are unchanged.
 
 ### CPU affinity
 
