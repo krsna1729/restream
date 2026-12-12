@@ -138,7 +138,15 @@ SRT cold prior (64 outputs per shard) and the 60% admission ceiling in
 `crates/restream-engine/src/egress/sizing.rs`. A second-host 4 Mbit/s loopback
 check delivered all 64 outputs just below 60% shard CPU. It also delivered
 all 96, but above that ceiling. Sender pressure and retransmissions mean
-this is delivery evidence, not a loss-free baseline. The defaults are unchanged.
+this is delivery evidence, not a loss-free baseline.
+
+On the second host, a separate startup test withheld SRT sink traffic for
+four seconds after the first dropped datagram. With 96 destinations on one
+shard, the default caller limit of 64 reached 64 in flight and 32 queued.
+The comparison limit of 16 reached 16 in flight and 16 queued. Both arms
+recovered and delivered to all 96 destinations after traffic resumed. This
+checks caller-pool queueing and recovery, not sustained throughput or API
+mutation capacity. The defaults are unchanged.
 
 ### CPU affinity
 
