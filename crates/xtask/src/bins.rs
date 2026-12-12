@@ -16,25 +16,7 @@ const BINARIES: [&str; 3] = ["restream", "test_harness", "moq_subscriber"];
 /// baseline-eligible.
 pub(crate) fn build_bench() -> StepResult {
     let features = std::env::var("RESTREAM_BENCH_FEATURES").unwrap_or_default();
-    let mut args = vec![
-        "build",
-        "--profile",
-        "bench",
-        "-p",
-        "restream",
-        "--bin",
-        "restream",
-        "-p",
-        "test_harness",
-        "--bin",
-        "test_harness",
-        "--bin",
-        "moq_subscriber",
-    ];
-    if !features.is_empty() {
-        args.extend(["--features", features.as_str()]);
-    }
-    run("cargo", &args, tmpdir_fallback())?;
+    build_measurement_profile("bench", &features)?;
     // Cargo writes a profile named `bench` to target/release and that name
     // cannot change, so this copy is the one bridge into target/bench/.
     copy_binaries("target/bench")?;
@@ -68,24 +50,8 @@ pub(crate) fn build_bench() -> StepResult {
 /// Release-profile binaries for qualification and performance evidence, kept
 /// apart from target/release (which the bench profile also writes).
 pub(crate) fn build_release() -> StepResult {
-    run(
-        "cargo",
-        &[
-            "build",
-            "--release",
-            "-p",
-            "restream",
-            "--bin",
-            "restream",
-            "-p",
-            "test_harness",
-            "--bin",
-            "test_harness",
-            "--bin",
-            "moq_subscriber",
-        ],
-        tmpdir_fallback(),
-    )?;
+    let features = std::env::var("RESTREAM_BENCH_FEATURES").unwrap_or_default();
+    build_measurement_profile("release", &features)?;
     copy_binaries("target/qual-release")?;
     let mut commit = git(&["rev-parse", "HEAD"]).unwrap_or_default();
     commit.push('\n');
@@ -93,11 +59,34 @@ pub(crate) fn build_release() -> StepResult {
         commit.push_str("dirty\n");
     }
     write(Path::new("target/qual-release/COMMIT"), &commit)?;
+    write(Path::new("target/qual-release/FEATURES"), &features)?;
     println!(
         "release binaries: target/qual-release (commit {})",
         commit.lines().next().unwrap_or_default()
     );
     Ok(())
+}
+
+fn build_measurement_profile(profile: &str, features: &str) -> StepResult {
+    let mut args = vec![
+        "build",
+        "--profile",
+        profile,
+        "-p",
+        "restream",
+        "--bin",
+        "restream",
+        "-p",
+        "test_harness",
+        "--bin",
+        "test_harness",
+        "--bin",
+        "moq_subscriber",
+    ];
+    if !features.is_empty() {
+        args.extend(["--features", features]);
+    }
+    run("cargo", &args, tmpdir_fallback())
 }
 
 /// `TMPDIR=/tmp` when the inherited TMPDIR is unset or unusable; rustc and

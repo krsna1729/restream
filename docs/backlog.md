@@ -7,18 +7,19 @@ the [assurance roadmap](assurance-roadmap.md).
 
 ## Contents
 
-- [Q-025 SRT shard law cross-host](#q-025-performance-opus-re-qualify-the-srt-shard-law-after-transport-convergence)
+- [Q-025 SRT connect concurrency](#q-025-qualify-srt-egress-connect-concurrency)
 - [Not planned](#not-planned)
   - [Q-033 host-level shard pool](#q-033-host-level-shard-pool)
   - [Q-071 HLS-to-HLS passthrough](#q-071-hls-to-hls-passthrough)
   - [Q-097 MediaMTX MoQ dialect interoperability](#q-097-mediamtx-moq-dialect-interoperability)
 
-### Q-025 [performance] [opus] Re-qualify the SRT shard law after transport convergence
-- Goal: qualify the SRT cold prior (64 outputs per shard at 4.8 Mbit/s,
-  `crates/restream-engine/src/egress/sizing.rs`, [SRT shard capacity](runtime-crossings.md#srt-shard-capacity))
-  and `srt_egress_connect_concurrency` (`crates/restream-engine/src/config.rs`) on a second host.
-- Gates: the single-shard SRT matrix on another host; no production policy
-  change without measured evidence.
+### Q-025 Qualify SRT egress connect concurrency
+
+- Goal: qualify the default `RESTREAM_SRT_EGRESS_CONNECT_CONCURRENCY` on a
+  second host. The single-shard steady-state delivery check is complete.
+- Gate: compare connect bursts that reach the default caller limit and
+  exercise queueing and recovery. Distinguish API mutation backpressure from
+  caller-pool backpressure before changing either default.
 
 ## Not planned
 
