@@ -39,6 +39,10 @@ flowchart TD
 
 - Use a clean checkout of the release branch and push its commit.
 - Confirm `gh` authentication and Docker.
+- Load `tls` on the Docker host before local release proof (see
+  [host kernel settings](configuration.md#host-kernel-settings)). The container
+  smoke test includes RTMPS even with `--skip-harness`. Hosted release jobs
+  that run these media checks use [the kernel TLS action](../.github/actions/kernel-tls/action.yml).
 - Each script checks its own tools; run it with `--help` when setup fails.
 - Branch dispatches never publish. Only a `v*` tag starts publishing.
 

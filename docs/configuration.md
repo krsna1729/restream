@@ -401,6 +401,21 @@ Each cipher is probed at startup; an RTMPS output whose cipher the kernel
 cannot offload fails clearly, and HTTPS HLS outputs fall back to Reqwest (see
 [HLS](#hls)).
 
+Enable kernel TLS (`CONFIG_TLS`) on the Linux host that runs Restream. If TLS is
+built as a module, load it on that host before starting a container:
+
+```sh
+sudo modprobe tls
+grep -w tls /proc/sys/net/ipv4/tcp_available_ulp
+```
+
+`sudo restream host-tune` loads the module and configures it to load at boot on
+a systemd host. For container deployments, run the host setup outside the
+container, on the machine or VM running the container engine. Do not grant
+`CAP_NET_ADMIN` to Restream to make the module load. The `grep` check confirms
+that the TLS ULP is available; Restream's startup probe checks actual cipher
+support from the running process.
+
 The server never needs root. Use the one-shot helpers in the same binary
 (`src/host/host_tuning.rs`):
 
