@@ -7,10 +7,19 @@ the [assurance roadmap](assurance-roadmap.md).
 
 ## Contents
 
+- [Q-025 SRT connect concurrency](#q-025-qualify-srt-egress-connect-concurrency)
 - [Not planned](#not-planned)
   - [Q-033 host-level shard pool](#q-033-host-level-shard-pool)
   - [Q-071 HLS-to-HLS passthrough](#q-071-hls-to-hls-passthrough)
   - [Q-097 MediaMTX MoQ dialect interoperability](#q-097-mediamtx-moq-dialect-interoperability)
+
+### Q-025 Qualify SRT egress connect concurrency
+
+- Goal: qualify the default `RESTREAM_SRT_EGRESS_CONNECT_CONCURRENCY` on a
+  second host. The single-shard steady-state delivery check is complete.
+- Gate: compare connect bursts that reach the default caller limit and
+  exercise queueing and recovery. Distinguish API mutation backpressure from
+  caller-pool backpressure before changing either default.
 
 ## Not planned
 
