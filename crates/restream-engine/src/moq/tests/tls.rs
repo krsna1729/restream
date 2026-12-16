@@ -197,8 +197,7 @@ fn trust_bundle_certificate_count_limit_accepts_os_scale_and_rejects_one_more() 
 #[test]
 fn oversized_certificate_der_is_rejected_before_parsing() {
     let oversized = oversized_cert_pem();
-    let len = oversized.len();
-    assert!(len < MAX_PEM_BYTES, "{len}");
+    assert!(oversized.len() < MAX_PEM_BYTES);
     let error = client_config(&[ALPN], Some(&oversized), false).unwrap_err();
     assert!(error.contains("certificate limit"), "{error}");
 }
