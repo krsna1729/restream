@@ -10,14 +10,17 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-/// Maximum certificates accepted in one chain or trust-root PEM bundle.
-pub const MAX_CERTIFICATES: usize = 16;
+/// Maximum certificates accepted in one server certificate chain or leaf.
+pub const MAX_CHAIN_CERTIFICATES: usize = 16;
+/// Maximum certificates accepted in one CA trust-root PEM bundle. System
+/// bundles such as Ubuntu's `SSL_CERT_FILE` carry more than 100 roots.
+pub const MAX_TRUST_BUNDLE_CERTIFICATES: usize = 512;
 /// Maximum DER bytes for one certificate. Generous for RSA, ECDSA and
 /// post-quantum certificate signatures while bounding per-certificate parsing.
 pub const MAX_CERTIFICATE_BYTES: usize = 64 * 1024;
 /// Maximum bytes read or parsed for one PEM input (certificate chain, trust
 /// bundle, or private key).
-pub const MAX_PEM_BYTES: usize = 256 * 1024;
+pub const MAX_PEM_BYTES: usize = 2 * 1024 * 1024;
 
 /// Reject PEM input larger than [`MAX_PEM_BYTES`] before decoding it.
 pub fn check_pem_len(what: &str, bytes: usize) -> Result<(), String> {
@@ -29,11 +32,13 @@ pub fn check_pem_len(what: &str, bytes: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Reject a chain or bundle with more than [`MAX_CERTIFICATES`] entries.
-pub fn check_certificate_count(what: &str, count: usize) -> Result<(), String> {
-    if count > MAX_CERTIFICATES {
+/// Reject a certificate chain or trust bundle with more than `limit` entries.
+/// Use [`MAX_CHAIN_CERTIFICATES`] for a server chain and
+/// [`MAX_TRUST_BUNDLE_CERTIFICATES`] for CA roots.
+pub fn check_certificate_count(what: &str, count: usize, limit: usize) -> Result<(), String> {
+    if count > limit {
         return Err(format!(
-            "{what}: {count} certificates exceeds the {MAX_CERTIFICATES}-certificate limit"
+            "{what}: {count} certificates exceeds the {limit}-certificate limit"
         ));
     }
     Ok(())
@@ -95,11 +100,30 @@ mod tests {
                 .unwrap_err()
                 .contains("PEM limit")
         );
-        assert!(check_certificate_count("test", MAX_CERTIFICATES).is_ok());
         assert!(
-            check_certificate_count("test", MAX_CERTIFICATES + 1)
+            check_certificate_count("test", MAX_CHAIN_CERTIFICATES, MAX_CHAIN_CERTIFICATES).is_ok()
+        );
+        assert!(
+            check_certificate_count("test", MAX_CHAIN_CERTIFICATES + 1, MAX_CHAIN_CERTIFICATES)
                 .unwrap_err()
                 .contains("certificate limit")
+        );
+        assert!(
+            check_certificate_count(
+                "test",
+                MAX_TRUST_BUNDLE_CERTIFICATES,
+                MAX_TRUST_BUNDLE_CERTIFICATES
+            )
+            .is_ok()
+        );
+        assert!(
+            check_certificate_count(
+                "test",
+                MAX_TRUST_BUNDLE_CERTIFICATES + 1,
+                MAX_TRUST_BUNDLE_CERTIFICATES
+            )
+            .unwrap_err()
+            .contains("certificate limit")
         );
         assert!(check_certificate_len("test", 1, MAX_CERTIFICATE_BYTES).is_ok());
         assert!(

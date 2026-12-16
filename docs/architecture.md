@@ -214,8 +214,8 @@ leaf package does not validate its downstream integration.
   interoperates with classical-only peers. This changes key exchange, not
   certificate authentication, and keeps TLS 1.2 available where it was
   already supported. Certificate chains and PEM root bundles share the
-  `restream_core::pem_limits` bounds (16 certificates, 64 KiB DER each,
-  256 KiB PEM) before parsing. Compio 0.19 still needs its `ring` feature for QUIC
+  `restream_core::pem_limits` bounds (16 certificates for a chain, 512 for a
+  CA trust bundle, 64 KiB DER each, 2 MiB PEM) before parsing. Compio 0.19 still needs its `ring` feature for QUIC
   endpoint helpers, ALPN inspection and token crypto; it does not choose the
   TLS session provider. `ring` also remains for Web Push, webhook HMAC and
   Reqwest's unused platform-verifier path.

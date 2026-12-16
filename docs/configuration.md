@@ -93,10 +93,11 @@ second. Many encrypted encoders behind one NAT address therefore reconnect a
 few seconds apart; a held handshake is counted in
 `ingressOwner.keyDerivationDrops`.
 
-TLS certificate loaders share one bound: a chain or root bundle may contain at
-most 16 certificates, each certificate at most 64 KiB DER, and one PEM file or
-input at most 256 KiB. Oversized input is rejected rather than truncated; it
-fails the MoQ listener start, egress output start, or HTTP client construction.
+TLS certificate loaders share one bound: a certificate chain may contain at
+most 16 certificates, a CA trust-root bundle at most 512, each certificate at
+most 64 KiB DER, and one PEM file or input at most 2 MiB. Oversized input is
+rejected rather than truncated; it fails the MoQ listener start, egress output
+start, or HTTP client construction.
 
 `RESTREAM_RTMPS_EXTRA_TRUST_ROOTS_PEM` is cached per path by the shared egress
 TLS cache, read off Tokio worker and shard threads, and reloaded when the file
@@ -180,8 +181,8 @@ MoQ ingest is off unless `RESTREAM_MOQ_INGEST_LISTEN` is set. Source:
 | Variable | Default | Range / values | Effect |
 |---|---|---|---|
 | `RESTREAM_MOQ_INGEST_LISTEN` | unset (off) | `IP:port`, non-zero port, e.g. `0.0.0.0:4443` | UDP address of the QUIC endpoint. Blank counts as unset |
-| `RESTREAM_MOQ_TLS_CERT` | unset | PEM file path | Certificate chain (at most 16 certificates, 64 KiB DER each, 256 KiB PEM); required when listening |
-| `RESTREAM_MOQ_TLS_KEY` | unset | PEM file path | Private key (at most 256 KiB PEM); required when listening |
+| `RESTREAM_MOQ_TLS_CERT` | unset | PEM file path | Certificate chain (at most 16 certificates, 64 KiB DER each, 2 MiB PEM); required when listening |
+| `RESTREAM_MOQ_TLS_KEY` | unset | PEM file path | Private key (at most 2 MiB PEM); required when listening |
 | `RESTREAM_MOQ_MAX_CONNECTIONS` | `64` | `1..=4096` | Concurrent handshakes plus publishers. An admitted viewer leaves this count |
 | `RESTREAM_MOQ_ORIGIN_MAX_VIEWERS` | `64` | `1..=4096` | Concurrent direct viewers across all pipelines |
 | `RESTREAM_MOQ_MAX_CONNECTIONS_PER_IP` | `16` | `1..=4096` | Connections one client (an IPv4 address or an IPv6 /64) holds at once, whether handshaking, publishing or viewing; past it its next connection is refused, so one client cannot take every slot of either cap |

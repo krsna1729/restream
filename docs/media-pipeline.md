@@ -1191,8 +1191,8 @@ The diagram shows a dashboard preview subscribing to a pipeline.
 Restream does not generate a certificate. TLS configuration builders live in
 `crates/restream-moq/src/tls.rs`; `crates/restream-engine/src/moq/mod.rs` re-exports them for
 the root transport and session owners. All certificate loaders share the
-bounds in `restream_core::pem_limits`: at most 16 certificates per chain or
-root bundle, 64 KiB DER per certificate, and 256 KiB per PEM file or input.
+bounds in `restream_core::pem_limits`: at most 16 certificates per chain and
+512 per CA trust bundle, 64 KiB DER per certificate, and 2 MiB per PEM file or input.
 Every certificate in a `ca=` bundle must be usable: a malformed certificate or
 one that cannot be a trust anchor rejects the bundle instead of being silently
 skipped alongside valid roots. The browser certificate pin is read through the

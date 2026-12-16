@@ -1257,25 +1257,72 @@ fn ktls_key_update_split_across_handshake_records_is_processed_once_complete() {
     assert_eq!(state.borrow().rx_updates, 1);
 }
 
-/// Real kernel kTLS TLS 1.3 key update round trip. The server sends
-/// `KeyUpdate(update_requested)` plus data under its new TX key; the client
-/// must update RX before reading that data, send its own KeyUpdate under the
-/// old TX key, then install the new TX key before its next application data.
-#[test]
-fn tls13_ktls_key_update_round_trip_uses_new_keys_both_directions() {
-    use std::io::Read as _;
-    if !super::ktls::supports(
-        ProtocolVersion::TLSv1_3,
-        CipherSuite::TLS13_AES_256_GCM_SHA384,
-    ) {
-        return;
+fn flush_until_connected(connection: &mut TlsTcpConnection, deadline: std::time::Instant) {
+    loop {
+        assert!(std::time::Instant::now() < deadline, "handshake timed out");
+        match connection.flush() {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(error) => panic!("handshake failed: {error}"),
+        }
     }
-    let cert_key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let cert = cert_key.cert.der().clone();
-    let key = PrivatePkcs8KeyDer::from(cert_key.signing_key.serialize_der());
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = std::thread::spawn(move || -> std::io::Result<()> {
+}
+
+fn read_exact_with_deadline(
+    connection: &mut TlsTcpConnection,
+    buffer: &mut [u8],
+    deadline: std::time::Instant,
+    context: &str,
+) {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "read timed out: {context}"
+        );
+        match connection.read(&mut buffer[filled..]) {
+            Ok(0) => panic!("unexpected EOF: {context}"),
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(error) => panic!("read failed: {context}: {error}"),
+        }
+    }
+}
+
+fn write_all_with_deadline(
+    connection: &mut TlsTcpConnection,
+    bytes: &[u8],
+    deadline: std::time::Instant,
+    context: &str,
+) {
+    let mut written = 0;
+    while written < bytes.len() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "write timed out: {context}"
+        );
+        match connection.write(&bytes[written..]) {
+            Ok(0) => panic!("unexpected zero write: {context}"),
+            Ok(count) => written += count,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(error) => panic!("write failed: {context}: {error}"),
+        }
+    }
+}
+
+fn tls13_key_update_server(
+    listener: TcpListener,
+    cert: rustls::pki_types::CertificateDer<'static>,
+    key: PrivatePkcs8KeyDer<'static>,
+) -> std::thread::JoinHandle<std::io::Result<()>> {
+    use std::io::Read as _;
+    std::thread::spawn(move || -> std::io::Result<()> {
         let (mut stream, _) = listener.accept()?;
         let mut server_config = test_server_config(cert, key);
         server_config.send_tls13_tickets = 0;
@@ -1300,7 +1347,27 @@ fn tls13_ktls_key_update_round_trip_uses_new_keys_both_directions() {
         assert_eq!(&again, b"again");
         tls.conn.send_close_notify();
         tls.flush()
-    });
+    })
+}
+
+/// Real kernel kTLS TLS 1.3 key update round trip. The server sends
+/// `KeyUpdate(update_requested)` plus data under its new TX key; the client
+/// must update RX before reading that data, send its own KeyUpdate under the
+/// old TX key, then install the new TX key before its next application data.
+#[test]
+fn tls13_ktls_key_update_round_trip_uses_new_keys_both_directions() {
+    if !super::ktls::supports(
+        ProtocolVersion::TLSv1_3,
+        CipherSuite::TLS13_AES_256_GCM_SHA384,
+    ) {
+        return;
+    }
+    let cert_key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert = cert_key.cert.der().clone();
+    let key = PrivatePkcs8KeyDer::from(cert_key.signing_key.serialize_der());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tls13_key_update_server(listener, cert, key);
 
     let client_stream = TcpStream::connect(addr).unwrap();
     client_stream.set_nonblocking(true).unwrap();
@@ -1312,63 +1379,36 @@ fn tls13_ktls_key_update_round_trip_uses_new_keys_both_directions() {
     )
     .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        assert!(std::time::Instant::now() < deadline, "handshake timed out");
-        match connection.flush() {
-            Ok(()) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            Err(error) => panic!("handshake failed: {error}"),
-        }
-    }
+    flush_until_connected(&mut connection, deadline);
     assert!(connection.is_ktls(), "client did not enter kTLS");
 
     let mut received = [0_u8; 6];
-    let mut filled = 0;
-    while filled < received.len() {
-        assert!(std::time::Instant::now() < deadline, "read timed out");
-        match connection.read(&mut received[filled..]) {
-            Ok(0) => panic!("unexpected EOF before key update data"),
-            Ok(count) => filled += count,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            Err(error) => panic!("read after peer key update failed: {error}"),
-        }
-    }
+    read_exact_with_deadline(
+        &mut connection,
+        &mut received,
+        deadline,
+        "read after peer key update",
+    );
     assert_eq!(&received, b"world2");
 
     // Client application data now uses the updated TX key installed after the
     // response KeyUpdate was sent under the old key.
-    let mut written = 0;
-    while written < 5 {
-        assert!(std::time::Instant::now() < deadline, "write timed out");
-        match connection.write(&b"reply"[written..]) {
-            Ok(0) => panic!("unexpected zero write"),
-            Ok(count) => written += count,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            Err(error) => panic!("write after peer key update failed: {error}"),
-        }
-    }
+    write_all_with_deadline(
+        &mut connection,
+        b"reply",
+        deadline,
+        "write after peer key update",
+    );
 
     // A locally initiated KeyUpdate goes out under the old key and installs
     // the next TX key before the following write.
     connection.refresh_traffic_keys().unwrap();
-    let mut written = 0;
-    while written < 5 {
-        assert!(std::time::Instant::now() < deadline, "write timed out");
-        match connection.write(&b"again"[written..]) {
-            Ok(0) => panic!("unexpected zero write"),
-            Ok(count) => written += count,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            Err(error) => panic!("write after local key update failed: {error}"),
-        }
-    }
+    write_all_with_deadline(
+        &mut connection,
+        b"again",
+        deadline,
+        "write after local key update",
+    );
     server
         .join()
         .expect("server thread panicked")

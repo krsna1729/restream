@@ -43,7 +43,7 @@ pub fn client_config(
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         if let Some(pem) = extra_ca_pem {
-            let certs = certificates(pem, "MoQ TLS CA")?;
+            let certs = certificates(pem, "MoQ TLS CA", pem_limits::MAX_TRUST_BUNDLE_CERTIFICATES)?;
             for certificate in certs {
                 roots
                     .add(certificate)
@@ -63,7 +63,11 @@ pub fn server_config(
     cert_chain_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<ServerConfig, String> {
-    let certs = certificates(cert_chain_pem, "MoQ TLS certificate")?;
+    let certs = certificates(
+        cert_chain_pem,
+        "MoQ TLS certificate",
+        pem_limits::MAX_CHAIN_CERTIFICATES,
+    )?;
     pem_limits::check_pem_len("MoQ TLS key", key_pem.len())?;
     let key =
         PrivateKeyDer::from_pem_slice(key_pem).map_err(|error| format!("MoQ TLS key: {error}"))?;
@@ -90,11 +94,15 @@ fn alpn_protocols(alpn: &[&str]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn certificates(pem: &[u8], what: &str) -> Result<Vec<CertificateDer<'static>>, String> {
+fn certificates(
+    pem: &[u8],
+    what: &str,
+    max_certificates: usize,
+) -> Result<Vec<CertificateDer<'static>>, String> {
     pem_limits::check_pem_len(what, pem.len())?;
     let mut certs = Vec::new();
     for certificate in CertificateDer::pem_slice_iter(pem) {
-        pem_limits::check_certificate_count(what, certs.len() + 1)?;
+        pem_limits::check_certificate_count(what, certs.len() + 1, max_certificates)?;
         let certificate = certificate.map_err(|error| format!("{what}: {error}"))?;
         pem_limits::check_certificate_len(what, certs.len() + 1, certificate.as_ref().len())?;
         certs.push(certificate);
@@ -192,37 +200,61 @@ mod tests {
         let mut exact_pem = pem_section(b"certificate");
         let cert_len = exact_pem.len();
         exact_pem.resize(pem_limits::MAX_PEM_BYTES, b'\n');
+        let chain = pem_limits::MAX_CHAIN_CERTIFICATES;
         assert_eq!(
-            certificates(&exact_pem, "test").unwrap().len(),
+            certificates(&exact_pem, "test", chain).unwrap().len(),
             1,
             "padding after the section is ignored"
         );
         assert!(cert_len < pem_limits::MAX_PEM_BYTES);
         exact_pem.push(b'\n');
-        let error = certificates(&exact_pem, "test").unwrap_err();
+        let error = certificates(&exact_pem, "test", chain).unwrap_err();
         assert!(error.contains("PEM limit"), "{error}");
 
         let exact_cert = pem_section(&vec![0_u8; pem_limits::MAX_CERTIFICATE_BYTES]);
-        assert_eq!(certificates(&exact_cert, "test").unwrap().len(), 1);
+        assert_eq!(certificates(&exact_cert, "test", chain).unwrap().len(), 1);
         let oversized_cert = pem_section(&vec![0_u8; pem_limits::MAX_CERTIFICATE_BYTES + 1]);
-        let error = certificates(&oversized_cert, "test").unwrap_err();
+        let error = certificates(&oversized_cert, "test", chain).unwrap_err();
         assert!(error.contains("certificate limit"), "{error}");
 
         let one = pem_section(b"certificate");
-        let exact_count = one.repeat(pem_limits::MAX_CERTIFICATES);
+        let exact_count = one.repeat(pem_limits::MAX_CHAIN_CERTIFICATES);
         assert_eq!(
-            certificates(&exact_count, "test").unwrap().len(),
-            pem_limits::MAX_CERTIFICATES
+            certificates(&exact_count, "test", chain).unwrap().len(),
+            pem_limits::MAX_CHAIN_CERTIFICATES
         );
-        let too_many = one.repeat(pem_limits::MAX_CERTIFICATES + 1);
-        let error = certificates(&too_many, "test").unwrap_err();
+        let too_many = one.repeat(pem_limits::MAX_CHAIN_CERTIFICATES + 1);
+        let error = certificates(&too_many, "test", chain).unwrap_err();
+        assert!(error.contains("certificate limit"), "{error}");
+    }
+
+    #[test]
+    fn trust_bundle_loader_accepts_os_scale_bundles_and_rejects_above_the_limit() {
+        let one = pem_section(b"certificate");
+        let trust = pem_limits::MAX_TRUST_BUNDLE_CERTIFICATES;
+
+        let os_like = one.repeat(112);
+        assert!(os_like.len() < pem_limits::MAX_PEM_BYTES);
+        assert_eq!(certificates(&os_like, "test", trust).unwrap().len(), 112);
+
+        let exact_count = one.repeat(trust);
+        assert!(exact_count.len() < pem_limits::MAX_PEM_BYTES);
+        assert_eq!(
+            certificates(&exact_count, "test", trust).unwrap().len(),
+            trust
+        );
+
+        let too_many = one.repeat(trust + 1);
+        assert!(too_many.len() < pem_limits::MAX_PEM_BYTES);
+        let error = certificates(&too_many, "test", trust).unwrap_err();
         assert!(error.contains("certificate limit"), "{error}");
     }
 
     #[test]
     fn certificate_loader_rejects_malformed_pem() {
         let malformed = b"-----BEGIN CERTIFICATE-----\nnot-base64\n-----END CERTIFICATE-----\n";
-        let error = certificates(malformed, "test").unwrap_err();
+        let error =
+            certificates(malformed, "test", pem_limits::MAX_CHAIN_CERTIFICATES).unwrap_err();
         assert!(error.contains("test:"), "{error}");
     }
 

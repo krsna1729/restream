@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use compio::quic::{ClientConfig, Endpoint, ServerConfig};
-use restream_core::pem_limits::{MAX_CERTIFICATE_BYTES, MAX_CERTIFICATES, MAX_PEM_BYTES};
+use restream_core::pem_limits::{
+    MAX_CERTIFICATE_BYTES, MAX_CHAIN_CERTIFICATES, MAX_PEM_BYTES, MAX_TRUST_BUNDLE_CERTIFICATES,
+};
 
 use restream_moq::tls::*;
 
@@ -165,15 +167,29 @@ fn pem_byte_limits_accept_exact_boundary_and_reject_oversized() {
 }
 
 #[test]
-fn certificate_count_limit_accepts_boundary_and_rejects_one_more() {
+fn chain_certificate_count_limit_accepts_boundary_and_rejects_one_more() {
     let (cert, key) = self_signed();
-    let exact = cert.repeat(MAX_CERTIFICATES);
+    let exact = cert.repeat(MAX_CHAIN_CERTIFICATES);
     assert!(server_config(&[ALPN], &exact, &key).is_ok());
-    assert!(client_config(&[ALPN], Some(&exact), false).is_ok());
 
-    let too_many = cert.repeat(MAX_CERTIFICATES + 1);
+    let too_many = cert.repeat(MAX_CHAIN_CERTIFICATES + 1);
     let error = server_config(&[ALPN], &too_many, &key).unwrap_err();
     assert!(error.contains("certificate limit"), "{error}");
+}
+
+#[test]
+fn trust_bundle_certificate_count_limit_accepts_os_scale_and_rejects_one_more() {
+    let (cert, _) = self_signed();
+    let os_like = cert.repeat(112);
+    assert!(os_like.len() < MAX_PEM_BYTES);
+    assert!(client_config(&[ALPN], Some(&os_like), false).is_ok());
+
+    let exact = cert.repeat(MAX_TRUST_BUNDLE_CERTIFICATES);
+    assert!(exact.len() < MAX_PEM_BYTES);
+    assert!(client_config(&[ALPN], Some(&exact), false).is_ok());
+
+    let too_many = cert.repeat(MAX_TRUST_BUNDLE_CERTIFICATES + 1);
+    assert!(too_many.len() < MAX_PEM_BYTES);
     let error = client_config(&[ALPN], Some(&too_many), false).unwrap_err();
     assert!(error.contains("certificate limit"), "{error}");
 }
@@ -181,7 +197,8 @@ fn certificate_count_limit_accepts_boundary_and_rejects_one_more() {
 #[test]
 fn oversized_certificate_der_is_rejected_before_parsing() {
     let oversized = oversized_cert_pem();
-    assert!(oversized.len() < MAX_PEM_BYTES, "{}", oversized.len());
+    let len = oversized.len();
+    assert!(len < MAX_PEM_BYTES, "{len}");
     let error = client_config(&[ALPN], Some(&oversized), false).unwrap_err();
     assert!(error.contains("certificate limit"), "{error}");
 }

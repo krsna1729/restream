@@ -447,7 +447,11 @@ fn parse_extra_trust_roots(path: &str, pem: &[u8]) -> Result<Vec<CertificateDer<
     let what = format!("egress TLS extra trust roots {path}");
     let mut certs = Vec::new();
     for certificate in CertificateDer::pem_slice_iter(pem) {
-        pem_limits::check_certificate_count(&what, certs.len() + 1)?;
+        pem_limits::check_certificate_count(
+            &what,
+            certs.len() + 1,
+            pem_limits::MAX_TRUST_BUNDLE_CERTIFICATES,
+        )?;
         let certificate =
             certificate.map_err(|error| format!("failed to parse {what}: {error}"))?;
         pem_limits::check_certificate_len(&what, certs.len() + 1, certificate.as_ref().len())?;
@@ -835,20 +839,28 @@ mod tests {
         let error = extra_trust_roots_from_pem_file(path.to_str().unwrap()).unwrap_err();
         assert!(error.contains("PEM limit"), "{error}");
 
-        let path = dir.write(
-            "exact-count.pem",
-            &cert.repeat(pem_limits::MAX_CERTIFICATES),
-        );
+        let os_like = cert.repeat(112);
+        assert!(os_like.len() < pem_limits::MAX_PEM_BYTES);
+        let path = dir.write("os-like.pem", &os_like);
         assert_eq!(
             extra_trust_roots_from_pem_file(path.to_str().unwrap())
                 .unwrap()
                 .len(),
-            pem_limits::MAX_CERTIFICATES
+            112
         );
-        let path = dir.write(
-            "too-many.pem",
-            &cert.repeat(pem_limits::MAX_CERTIFICATES + 1),
+
+        let exact_count = cert.repeat(pem_limits::MAX_TRUST_BUNDLE_CERTIFICATES);
+        assert!(exact_count.len() < pem_limits::MAX_PEM_BYTES);
+        let path = dir.write("exact-count.pem", &exact_count);
+        assert_eq!(
+            extra_trust_roots_from_pem_file(path.to_str().unwrap())
+                .unwrap()
+                .len(),
+            pem_limits::MAX_TRUST_BUNDLE_CERTIFICATES
         );
+        let too_many = cert.repeat(pem_limits::MAX_TRUST_BUNDLE_CERTIFICATES + 1);
+        assert!(too_many.len() < pem_limits::MAX_PEM_BYTES);
+        let path = dir.write("too-many.pem", &too_many);
         let error = extra_trust_roots_from_pem_file(path.to_str().unwrap()).unwrap_err();
         assert!(error.contains("certificate limit"), "{error}");
 

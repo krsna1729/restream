@@ -520,8 +520,8 @@ that cannot safely be taken by another thread.
   is installed. TLS 1.2 has no KeyUpdate, so its AES-GCM kTLS transmit
   accounting uses the same conservative 2^20-record budget (below rustls'
   2^24 limit) and closes the output before the budget can be exceeded.
-  Extra trust roots are bounded by the shared PEM limits (16 certificates,
-  64 KiB DER each, 256 KiB PEM).
+  Extra trust roots are bounded by the shared PEM limits (512 certificates,
+  64 KiB DER each, 2 MiB PEM).
 - Raw-to-FLV payload conversion is memoized per shard
   (`SharedRtmpPayloadCache`), so outputs on one shard share converted
   `Bytes`.

@@ -32,7 +32,11 @@ pub fn client_builder_with_pem_roots(pem: &[u8]) -> Result<ClientBuilder, String
     let mut roots = webpki_roots();
     for (index, certificate) in CertificateDer::pem_slice_iter(pem).enumerate() {
         let position = index + 1;
-        pem_limits::check_certificate_count(WHAT, position)?;
+        pem_limits::check_certificate_count(
+            WHAT,
+            position,
+            pem_limits::MAX_TRUST_BUNDLE_CERTIFICATES,
+        )?;
         let certificate =
             certificate.map_err(|error| format!("not a PEM certificate bundle: {error}"))?;
         pem_limits::check_certificate_len(WHAT, position, certificate.as_ref().len())?;
@@ -84,7 +88,9 @@ fn tls_config(roots: RootCertStore) -> ClientConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use restream_core::pem_limits::{MAX_CERTIFICATE_BYTES, MAX_CERTIFICATES, MAX_PEM_BYTES};
+    use restream_core::pem_limits::{
+        MAX_CERTIFICATE_BYTES, MAX_PEM_BYTES, MAX_TRUST_BUNDLE_CERTIFICATES,
+    };
 
     fn self_signed_pem() -> Vec<u8> {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -116,9 +122,16 @@ mod tests {
         let error = client_builder_with_pem_roots(&oversized).unwrap_err();
         assert!(error.contains("PEM limit"), "{error}");
 
-        let exact_count = cert.repeat(MAX_CERTIFICATES);
+        // System CA bundles carry well over the 16-certificate chain bound.
+        let os_like = cert.repeat(112);
+        assert!(os_like.len() < MAX_PEM_BYTES);
+        assert!(client_builder_with_pem_roots(&os_like).is_ok());
+
+        let exact_count = cert.repeat(MAX_TRUST_BUNDLE_CERTIFICATES);
+        assert!(exact_count.len() < MAX_PEM_BYTES);
         assert!(client_builder_with_pem_roots(&exact_count).is_ok());
-        let too_many = cert.repeat(MAX_CERTIFICATES + 1);
+        let too_many = cert.repeat(MAX_TRUST_BUNDLE_CERTIFICATES + 1);
+        assert!(too_many.len() < MAX_PEM_BYTES);
         let error = client_builder_with_pem_roots(&too_many).unwrap_err();
         assert!(error.contains("certificate limit"), "{error}");
 
