@@ -731,7 +731,7 @@ impl Origin {
     ) -> Result<OriginSession, String> {
         #[cfg(test)]
         if pipeline_id == INJECTED_PANIC_ATTACH_PIPELINE {
-            panic!("injected MoQ origin attach panic");
+            std::panic::resume_unwind(Box::new("injected MoQ origin attach panic"));
         }
         let served = self.attach(pipeline_id).await?;
         Ok(OriginSession::new(

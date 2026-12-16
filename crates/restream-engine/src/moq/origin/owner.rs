@@ -498,7 +498,7 @@ async fn serve_origin(
                 let reply = DeferredOnPanic::new(reply);
                 #[cfg(test)]
                 if pipeline_id == super::INJECTED_PANIC_OWNER_PIPELINE {
-                    panic!("injected MoQ origin owner panic");
+                    std::panic::resume_unwind(Box::new("injected MoQ origin owner panic"));
                 }
                 if shutdown.is_cancelled() || origin.closed.get() {
                     let reply = reply.into_inner();
