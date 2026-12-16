@@ -78,10 +78,12 @@ its own, for example `cargo xtask clippy-lib` or `cargo xtask docs-audit`.
 | `moq-interop` (MoQ interop) | `moq-dev-interop --browsers` | `master`, manual runs, and pull requests touching MoQ/egress (root or engine), `crates/restream-{core,sync,moq}/`, moved MoQ harness sources, MoQ peer/browser tools or `ci.yml` |
 | `docker-runtime-smoke` | `cargo xtask container smoke` on a source-built image | Dockerfile and its source/build inputs: root manifests and Rust sources, frontend, bootstrap scripts, vendor/workspace crates, `distribution/`, container tests and workflow setup |
 
-`nightly-full-certification.yml` adds `cargo test --workspace --all-features`,
-a nightly container smoke and the full harness shard matrix. Nightly and
-release both read that matrix from `crates/xtask/src/qualify/shards.rs`; the PR and
-`master` shard lists above live in `ci.yml`.
+`nightly-full-certification.yml` runs weekly on Sunday (and on manual
+dispatch): it adds `cargo test --workspace --all-features`, a container smoke
+and the full harness shard matrix. It and release both read that matrix from
+`crates/xtask/src/qualify/shards.rs`; the PR and `master` shard lists above
+live in `ci.yml`. The Security SBOM scan follows one hour later weekly, and
+Dependabot runs monthly.
 
 `codeql.yml` runs CodeQL (`Analyze (actions)`, `Analyze (javascript-typescript)`,
 `Analyze (rust)`) on every pull request, `master` push and weekly. It replaces
@@ -130,7 +132,9 @@ Implementation ownership and test-package selection are not identical:
 | `crates/restream-core/src/codec/` | `cargo test -p restream-core --lib`; also `cargo test -p restream-engine --lib codec::tests` for retained consumer tests |
 | `crates/restream-domain/src/` | `cargo test -p restream-domain`, `cargo test --test architecture` and `cargo test -p restream --lib application::runtime_state` for the TypeScript drift test |
 | `crates/restream-engine/src/` | `cargo test -p restream-engine --lib <module>::`; the `api::runtime_views`, `application` and `application::capacity` suites for engine consumers |
-| `crates/restream-http/` | `cargo test -p restream-http --test trust_roots` exercises real HTTPS requests, checks hybrid and classical key exchange at the peer, and verifies the trust-root policy without a process-default provider |
+| `crates/restream-http/` | `cargo test -p restream-http --test trust_roots` exercises real HTTPS requests, checks hybrid and classical key exchange at the peer, trusts a self-signed and an ML-DSA certificate through `client_builder_with_pem_roots`, and verifies the trust-root policy without a process-default provider |
+| `crates/restream-engine/src/egress/tls/client_config.rs` | `cargo test -p restream-engine --lib egress::tls::client_config::tests` covers bounded root loading, content/ordering reload races, last-known-good retention and its warning, default-root separation, and self-signed/ML-DSA handshakes |
+| `crates/restream-engine/src/hls_upload.rs` | `cargo test -p restream-engine --lib hls_upload::tests` covers per-path upload client reuse, PEM reload, last-known-good uploads, cache ordering and malformed initial roots |
 | `crates/restream-sync/src/ring_buffer.rs` and readers | `cargo test -p restream-sync --lib ring_buffer::tests` |
 | `crates/restream-sync/src/byte_queue.rs` | `cargo test -p restream-sync --lib byte_queue::tests` |
 | `crates/restream-sync/src/standby_gop.rs` | `cargo test -p restream-sync --lib` and `cargo test -p restream --test standby_gop` for retained consumers |

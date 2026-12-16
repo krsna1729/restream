@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use compio::quic::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use compio::quic::{ClientConfig, ServerConfig, TransportConfig, VarInt};
+use restream_core::pem_limits;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{self, CryptoProvider, aws_lc_rs};
 use rustls::pki_types::pem::PemObject;
@@ -43,9 +44,10 @@ pub fn client_config(
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         if let Some(pem) = extra_ca_pem {
             let certs = certificates(pem, "MoQ TLS CA")?;
-            let (added, _ignored) = roots.add_parsable_certificates(certs);
-            if added == 0 {
-                return Err("MoQ TLS CA: no usable certificate".to_string());
+            for certificate in certs {
+                roots
+                    .add(certificate)
+                    .map_err(|error| format!("MoQ TLS CA: unusable certificate: {error}"))?;
             }
         }
         builder.with_root_certificates(roots).with_no_client_auth()
@@ -62,6 +64,7 @@ pub fn server_config(
     key_pem: &[u8],
 ) -> Result<ServerConfig, String> {
     let certs = certificates(cert_chain_pem, "MoQ TLS certificate")?;
+    pem_limits::check_pem_len("MoQ TLS key", key_pem.len())?;
     let key =
         PrivateKeyDer::from_pem_slice(key_pem).map_err(|error| format!("MoQ TLS key: {error}"))?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider())
@@ -88,9 +91,14 @@ fn alpn_protocols(alpn: &[&str]) -> Vec<Vec<u8>> {
 }
 
 fn certificates(pem: &[u8], what: &str) -> Result<Vec<CertificateDer<'static>>, String> {
-    let certs = CertificateDer::pem_slice_iter(pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("{what}: {error}"))?;
+    pem_limits::check_pem_len(what, pem.len())?;
+    let mut certs = Vec::new();
+    for certificate in CertificateDer::pem_slice_iter(pem) {
+        pem_limits::check_certificate_count(what, certs.len() + 1)?;
+        let certificate = certificate.map_err(|error| format!("{what}: {error}"))?;
+        pem_limits::check_certificate_len(what, certs.len() + 1, certificate.as_ref().len())?;
+        certs.push(certificate);
+    }
     if certs.is_empty() {
         return Err(format!("{what}: no certificate in PEM"));
     }
@@ -100,7 +108,9 @@ fn certificates(pem: &[u8], what: &str) -> Result<Vec<CertificateDer<'static>>, 
 pub fn leaf_sha256_hex(pem: &[u8]) -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
+    pem_limits::check_pem_len("MoQ TLS certificate", pem.len()).ok()?;
     let leaf = CertificateDer::pem_slice_iter(pem).next()?.ok()?;
+    pem_limits::check_certificate_len("MoQ TLS certificate", 1, leaf.as_ref().len()).ok()?;
     let digest = Sha256::digest(leaf.as_ref());
     Some(
         digest
@@ -157,5 +167,80 @@ impl ServerCertVerifier for SignatureOnlyVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    fn pem_section(der: &[u8]) -> Vec<u8> {
+        let encoded = STANDARD.encode(der);
+        let mut pem = b"-----BEGIN CERTIFICATE-----\n".to_vec();
+        for line in encoded.as_bytes().chunks(64) {
+            pem.extend_from_slice(line);
+            pem.push(b'\n');
+        }
+        pem.extend_from_slice(b"-----END CERTIFICATE-----\n");
+        pem
+    }
+
+    #[test]
+    fn certificate_loader_enforces_total_pem_certificate_and_count_boundaries() {
+        let mut exact_pem = pem_section(b"certificate");
+        let cert_len = exact_pem.len();
+        exact_pem.resize(pem_limits::MAX_PEM_BYTES, b'\n');
+        assert_eq!(
+            certificates(&exact_pem, "test").unwrap().len(),
+            1,
+            "padding after the section is ignored"
+        );
+        assert!(cert_len < pem_limits::MAX_PEM_BYTES);
+        exact_pem.push(b'\n');
+        let error = certificates(&exact_pem, "test").unwrap_err();
+        assert!(error.contains("PEM limit"), "{error}");
+
+        let exact_cert = pem_section(&vec![0_u8; pem_limits::MAX_CERTIFICATE_BYTES]);
+        assert_eq!(certificates(&exact_cert, "test").unwrap().len(), 1);
+        let oversized_cert = pem_section(&vec![0_u8; pem_limits::MAX_CERTIFICATE_BYTES + 1]);
+        let error = certificates(&oversized_cert, "test").unwrap_err();
+        assert!(error.contains("certificate limit"), "{error}");
+
+        let one = pem_section(b"certificate");
+        let exact_count = one.repeat(pem_limits::MAX_CERTIFICATES);
+        assert_eq!(
+            certificates(&exact_count, "test").unwrap().len(),
+            pem_limits::MAX_CERTIFICATES
+        );
+        let too_many = one.repeat(pem_limits::MAX_CERTIFICATES + 1);
+        let error = certificates(&too_many, "test").unwrap_err();
+        assert!(error.contains("certificate limit"), "{error}");
+    }
+
+    #[test]
+    fn certificate_loader_rejects_malformed_pem() {
+        let malformed = b"-----BEGIN CERTIFICATE-----\nnot-base64\n-----END CERTIFICATE-----\n";
+        let error = certificates(malformed, "test").unwrap_err();
+        assert!(error.contains("test:"), "{error}");
+    }
+
+    #[test]
+    fn client_trust_store_rejects_a_bundle_with_an_unusable_certificate() {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let mut bundle = certified.cert.pem().into_bytes();
+        bundle.extend_from_slice(&pem_section(b"not a certificate"));
+        let error = client_config(&["moq-lite-06"], Some(&bundle), false).unwrap_err();
+        assert!(error.contains("MoQ TLS CA"), "{error}");
+        assert!(error.contains("unusable certificate"), "{error}");
+        assert!(
+            client_config(
+                &["moq-lite-06"],
+                Some(certified.cert.pem().as_bytes()),
+                false
+            )
+            .is_ok()
+        );
     }
 }

@@ -152,10 +152,11 @@ The diagram shows the gate states during a promotion.
 1. Promotion demotes the old input's gate and waits until its in-flight
    publications drain (`crates/restream-engine/src/engine_ingest.rs`).
 2. It arms the target gate (`AwaitingKeyframe`).
-3. RTMP, SRT, MoQ and recirculation standbys keep the newest compressed GOP in
-   a `StandbyGopCache` (`crates/restream-sync/src/standby_gop.rs`): 16 MiB of payload and
-   2,048 packets per input by default. Crossing either limit drops the cache
-   until the next keyframe.
+3. RTMP, SRT, MoQ, HLS push and pull, file ingest and recirculation standbys
+   keep the newest compressed GOP in a `StandbyGopCache`
+   (`crates/restream-sync/src/standby_gop.rs`): 16 MiB of payload and 2,048
+   packets per input by default. Crossing either limit drops the cache until
+   the next keyframe.
 4. On the target's next packet, a cache that starts with a video keyframe is
    replayed once and activates the gate. Without one, the target waits for
    its next live video keyframe.
@@ -430,9 +431,16 @@ The diagram shows one RTMP output from its ring to the destination socket.
 - **RTMPS.** Rustls completes TLS, then the session keys move to Linux kTLS
   (`crates/restream-engine/src/egress/tls/`). Only AES-GCM suites are offered. An unsupported
   suite or a kTLS install error fails the output; there is no userspace-TLS
-  fallback. After the handoff, TLS 1.3 session tickets are discarded and a
-  `KeyUpdate` closes the output. `RESTREAM_RTMPS_EXTRA_TRUST_ROOTS_PEM` adds
-  trust roots to the bundled web roots.
+  fallback. After the handoff, TLS 1.3 session tickets are discarded, so
+  session resumption is not used. Post-kTLS TLS 1.3 `KeyUpdate` is supported:
+  rustls' kernel connection derives the next traffic secrets, the RX kernel
+  key is replaced before the next record is read, and an `update_requested`
+  response is sent under the old TX key before the new TX key is installed.
+  Malformed or failed key updates close the output without accepting records
+  under stale keys. `RESTREAM_RTMPS_EXTRA_TRUST_ROOTS_PEM` adds
+  bounded, reload-aware trust roots to the bundled web roots through the same
+  shared cache as HTTPS HLS PUT; new TLS connections use a valid content change
+  and keep last-known-good roots on a bad/missing update.
 - **Socket.** One shared Compio `TcpStream` per leaf. RX reads are 4 KiB;
   staged and in-flight TX is bounded at 64 KiB by default
   (`crates/restream-engine/src/egress/backends/compio_tcp/stream.rs`).
@@ -794,6 +802,10 @@ Sources: `src/api/hls_ingest.rs`, `crates/restream-engine/src/hls_ingest/`,
   copies that join. fMP4 decodes and plans a whole bounded `moof` in the
   poll that first reaches it (about 0.5 ms at 16384 samples on a Zen 1 VM),
   and its box walk counts nested boxes toward the 4096-step bound.
+- **Standby.** A push or pull session whose input is not selected caches its
+  newest complete GOP in a `StandbyGopCache` without forwarding. Promotion
+  replays that GOP once before its next live packet; a failed object, changed
+  init or discontinuity clears the cache.
 - **Bad segment.** A segment that fails to demux is dropped and counted. The
   timeline re-anchors and publishing continues.
 - **Known limit.** An init lost on the wire under the same URI is invisible;
@@ -965,7 +977,9 @@ The diagram shows the preview path from the ring to the browser.
 
 MoQ negotiates moq-lite (`moq-lite-03` to `moq-lite-06`) or IETF MOQT
 drafts 14–22 using `moq-net` on Compio QUIC. One listener serves publishers
-(ingest) and viewers (origin). `moq-mux` publishes both hang `catalog.json`
+(ingest) and viewers (origin); transport sessions run on `moq-ingest` while
+served origin generations, pumps and watchers run on the dedicated
+`moq-origin` Compio thread. `moq-mux` publishes both hang `catalog.json`
 (plus its compressed form) and MSF `catalog`; media tracks use LOC.
 A checked local adapter (`moq_transport::local`) preserves the `!Send`
 transport owner while satisfying moq-net's `Send + Sync` transport bounds.
@@ -989,26 +1003,29 @@ runtime; the lower-crate dependency does not imply a task or thread handoff.
 | `RESTREAM_MOQ_MAX_CONNECTIONS_PER_IP` | 16 | clamp 1–4096; connections of any kind per IPv4 address or IPv6 /64 |
 
 An invalid setting logs `restream.moq.ingest.config_invalid` and the listener
-stays off. An unreadable PEM or a bind error logs
+stays off. An unreadable or oversized PEM or a bind error logs
 `restream.moq.ingest.start_failed`; the listener supervisor then retries the
-start, and restarts a listener whose thread panicked
-(`restream.moq.ingest.faulted`) or whose accept loop ended without a shutdown,
+start, and restarts a listener whose `moq-ingest` thread panicked
+(`restream.moq.ingest.faulted`), whose `moq-origin` owner panicked
+(`restream.moq.origin.faulted`), or whose accept loop ended without a shutdown,
 after 1 s doubling to 30 s, counted in `moqListener.restarts` on
 `/api/v1/engine/health`. `moqt://` egress does not need the
 listener.
 
 ### MoQ ingest
 
-One OS thread, `moq-ingest`, runs a Compio runtime that owns the endpoint,
-every connection, frame conversion and ring publication. Tokio only admits the
-publisher, applies the probe and records the disconnect.
+Two OS threads start with the listener. `moq-ingest` runs a Compio runtime that
+owns the QUIC endpoint, every transport connection, publisher frame conversion
+and ring publication; `moq-origin` owns served generations, source-ring pumps
+and track-set watchers. Tokio only admits the publisher, applies the probe and
+records the disconnect.
 
 ```mermaid
 flowchart LR
     Pub["publisher<br/>native QUIC or WebTransport"] --> Accept["transport::accept<br/>ALPN, CONNECT (moq-ingest)"]
     Accept --> Setup["Server::accept_request<br/>moq-lite or IETF SETUP"]
     Setup --> Route{"token or<br/>subscriber role?"}
-    Route -->|yes| Origin["MoQ origin"]
+    Route -->|yes| Origin["MoQ origin attach<br/>(moq-ingest → moq-origin)"]
     Route -->|no| Session["ingest session<br/>announce, catalog"]
     Session -.->|"admit, probe"| Tokio["TokioLifecycle<br/>(Tokio)"]
     Session --> Tracks["IngestTrack / CmafTrack"]
@@ -1072,25 +1089,30 @@ The diagram shows a publisher connection from QUIC accept to the ring.
 ### MoQ origin
 
 The same listener serves a pipeline straight to viewers: the dashboard player
-over WebTransport, or a moq-lite/IETF client over native QUIC.
+over WebTransport, or a moq-lite/IETF client over native QUIC. The viewer's
+transport session stays on `moq-ingest`; admission, generation attach/serving
+and retirement live on the dedicated `moq-origin` owner.
 
 ```mermaid
 sequenceDiagram
     participant UI as MoqPreview (browser)
     participant API as POST /api/v1/pipelines/{id}/moq-token
     participant L as moq-ingest listener
-    participant O as Origin
+    participant O as moq-origin owner
     participant R as pipeline RingBuffer
     UI->>API: mintMoqPreview(pipelineId)
     API-->>UI: token, url, broadcast, expiresAt, certificateSha256
     UI->>L: WebTransport CONNECT url?token=… (normal TLS checks)
     Note over UI,L: on failure, retry with serverCertificateHashes = certificateSha256
     L->>L: MoQ SETUP (accept_request)
-    L->>O: admit: verify token, take ViewerSlots slot
-    O->>O: first viewer starts the broadcast pump
-    R-->>O: RingPublisher reads batches, HangBroadcast writes groups
-    UI->>O: subscribe catalog.json and tracks (@moq/watch)
-    O-->>UI: catalog and media groups
+    L->>L: admit: verify token, take ViewerSlots slot
+    L->>O: Attach command (bounded channel)
+    O->>O: resolve pipeline, join/install generation, start broadcast pump
+    R-->>O: RingPublisher reads batches, HangBroadcast writes shared-Bytes groups
+    O-->>L: OriginSession (publisher, closed token, viewer count)
+    L-->>UI: complete SETUP; subscribe catalog.json and tracks (@moq/watch)
+    O-->>L: shared catalog and media Bytes
+    L-->>UI: catalog and media groups
 ```
 
 The diagram shows a dashboard preview subscribing to a pipeline.
@@ -1107,13 +1129,16 @@ The diagram shows a dashboard preview subscribing to a pipeline.
   the next gets application error 1. An admitted viewer leaves the connection
   count.
 - **Serving.** The first viewer of a pipeline starts a served generation: one
-  broadcast, named by the pipeline id. A pump task on the listener thread
-  reads the ring in batches (64 units or 1 MiB) and sleeps until the ring
-  publishes. Viewers of one pipeline share it; the last viewer to leave stops
-  a generation that was started for viewers. A pipeline with no usable media
-  is refused as not found.
+  broadcast, named by the pipeline id. A pump task on `moq-origin` reads the
+  ring in batches (64 units or 1 MiB) and sleeps until the ring publishes.
+  Viewers of one pipeline share it; the last viewer to leave sets its retire
+  flag and coalesces onto the origin's shared one-slot wake, stopping a
+  generation that was started for viewers. A pipeline with no usable media is
+  refused as not found. An attach
+  waiting on a pipeline's locks occupies only its own owner task; the owner
+  loop and `moq-ingest` keep serving other viewers and publishers.
 - **Generations.** A generation's track set is fixed. A watcher on the
-  listener runtime re-resolves the pipeline's track set (video/audio presence
+  `moq-origin` runtime re-resolves the pipeline's track set (video/audio presence
   and the codec configuration identity the catalog describes) when the ring's
   track metadata changes and on an absolute one-second deadline that
   publications cannot push back. Presence is the ring's current track set
@@ -1150,8 +1175,10 @@ The diagram shows a dashboard preview subscribing to a pipeline.
   `WebTransport` and `VideoDecoder`. It loads `@moq/watch` on demand, connects
   with normal certificate checks, and pins `certificateSha256` only if that
   fails. It reports failure when no frame decodes within 15 s.
-- **Loom.** `tests/moq_origin_loom.rs` models the viewer cap and the
-  ring-to-pump wake.
+- **Loom.** `tests/moq_origin_loom.rs` models the viewer cap, atomic
+  attach-vs-retirement, two retiring generations sharing the one-slot retire
+  wake and the ring-to-pump wake. `tests/keyed_lock_loom.rs` models the
+  per-pipeline attach and selection lock.
 
 ### MoQ TLS and certificates
 
@@ -1163,7 +1190,14 @@ The diagram shows a dashboard preview subscribing to a pipeline.
 
 Restream does not generate a certificate. TLS configuration builders live in
 `crates/restream-moq/src/tls.rs`; `crates/restream-engine/src/moq/mod.rs` re-exports them for
-the root transport and session owners.
+the root transport and session owners. All certificate loaders share the
+bounds in `restream_core::pem_limits`: at most 16 certificates per chain or
+root bundle, 64 KiB DER per certificate, and 256 KiB per PEM file or input.
+Every certificate in a `ca=` bundle must be usable: a malformed certificate or
+one that cannot be a trust anchor rejects the bundle instead of being silently
+skipped alongside valid roots. The browser certificate pin is read through the
+same bounded file reader at startup; an unreadable, oversized or unusable
+certificate leaves the pin unset and logs a warning.
 
 ### MoQ egress
 
@@ -1313,7 +1347,8 @@ Package boundaries do not change these execution owners. See
 | SRT ingest | `srt-in-<port>[-<n>]` | srt-rs `Owner` (socket, peers, timers), `SrtPublisherMedia` |
 | HLS push ingest | axum handler on Tokio; session on `restream-media` | bounded bodies, per-key and shared budgets, session outbox |
 | HLS pull ingest | `HlsPullTask` on Tokio (async HTTP); session on `restream-media` | same as push |
-| MoQ ingest and origin | `moq-ingest` | Compio QUIC endpoint, sessions, origin pumps |
+| MoQ ingest | `moq-ingest` | Compio QUIC endpoint, transport sessions, handshake, frame conversion, ring push |
+| MoQ origin | `moq-origin` | Compio runtime for served generations, source-ring pumps, track-set watchers; shared-`Bytes` broadcast fanout |
 | FFmpeg stage | `restream-ffin`, `restream-ffout`, FFmpeg child | pipe buffers, stage output ring |
 | Audio router, SRT TS muxer, HLS segmenters | `restream-media` | output ring, `TsChunkRing`, `HlsStore`, `Fmp4HlsStore` |
 | Recording | feed and TS muxing on `restream-media`; file writer on a dedicated OS thread | recording ring reader, TS batches and `MemoryQueue` (`crates/restream-engine/src/recording/mod.rs`) |

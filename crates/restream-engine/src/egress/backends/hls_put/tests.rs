@@ -151,6 +151,35 @@ fn an_upload_sends_head_then_body_and_reads_the_status() {
 }
 
 #[test]
+fn fmp4_init_and_media_use_cmaf_paths_and_content_types() {
+    let target = HlsPutTarget::parse("http://origin:8080/live/out.m3u8").unwrap();
+    let init = UploadRequest {
+        target: UploadTarget::Init,
+        file_name: "r1-init.mp4".to_string(),
+        content_type: crate::hls::upload_policy::HLS_FMP4_INIT_CONTENT_TYPE,
+        body: Bytes::from_static(b"init"),
+        fresh_connection: false,
+    };
+    let media = UploadRequest {
+        target: UploadTarget::Segment { sequence: 0 },
+        file_name: "r1-0.m4s".to_string(),
+        content_type: crate::hls::upload_policy::HLS_FMP4_SEGMENT_CONTENT_TYPE,
+        body: Bytes::from_static(b"media"),
+        fresh_connection: false,
+    };
+    assert_eq!(target.request_target(&init), "/live/r1-init.mp4");
+    assert_eq!(target.request_target(&media), "/live/r1-0.m4s");
+    let init_head =
+        String::from_utf8_lossy(&Exchange::new(&target, &init, deadline()).head).to_string();
+    assert!(init_head.starts_with("PUT /live/r1-init.mp4 HTTP/1.1\r\n"));
+    assert!(init_head.contains("Content-Type: video/mp4\r\n"));
+    let media_head =
+        String::from_utf8_lossy(&Exchange::new(&target, &media, deadline()).head).to_string();
+    assert!(media_head.starts_with("PUT /live/r1-0.m4s HTTP/1.1\r\n"));
+    assert!(media_head.contains("Content-Type: video/iso.segment\r\n"));
+}
+
+#[test]
 fn an_early_rejection_completes_before_the_body_is_sent() {
     let target = HlsPutTarget::parse("http://origin/live/out.m3u8").unwrap();
     let request = segment("r1-0.ts", b"a large body the server will not wait for");

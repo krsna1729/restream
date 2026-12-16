@@ -620,3 +620,107 @@ async fn hls_segment_boundaries_preserve_non_decreasing_dts_per_stream() {
         prev_segment_last_dts = Some(segment_last_dts);
     }
 }
+
+#[test]
+fn fmp4_publish_exposes_init_and_map_playlist_together() {
+    let store = test_store();
+    assert!(store.snapshot().is_none());
+    store.publish_fmp4_segment(
+        2.0,
+        Bytes::from_static(b"init"),
+        Bytes::from_static(b"media"),
+    );
+
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.format, HlsSegmentFormat::Fmp4);
+    assert_eq!(snapshot.init_segment.as_deref(), Some(b"init".as_slice()));
+    assert_eq!(snapshot.segments.len(), 1);
+    assert_eq!(snapshot.segments[0].data.as_ref(), b"media");
+    assert!(snapshot.playlist.contains("#EXT-X-VERSION:7\n"));
+    assert!(snapshot.playlist.contains("#EXT-X-MAP:URI=\"init.mp4\"\n"));
+    assert!(snapshot.playlist.contains("#EXTINF:2.000,\nseg0.m4s\n"));
+    assert_eq!(
+        store.get_init_segment().as_deref(),
+        Some(b"init".as_slice())
+    );
+    assert_eq!(
+        store.get_playlist().as_deref(),
+        Some(snapshot.playlist.as_str())
+    );
+}
+
+#[test]
+fn fmp4_and_ts_segments_do_not_mix_in_one_store() {
+    let store = test_store();
+    store.publish_fmp4_segment(
+        1.0,
+        Bytes::from_static(b"init"),
+        Bytes::from_static(b"fmp4"),
+    );
+    store.push_segment(1.0, Bytes::from_static(b"ts"));
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.format, HlsSegmentFormat::Fmp4);
+    assert_eq!(snapshot.segments.len(), 1);
+    assert_eq!(snapshot.segments[0].data.as_ref(), b"fmp4");
+
+    let ts = test_store();
+    ts.push_segment(1.0, Bytes::from_static(b"ts"));
+    ts.publish_fmp4_segment(
+        1.0,
+        Bytes::from_static(b"init"),
+        Bytes::from_static(b"fmp4"),
+    );
+    let snapshot = ts.snapshot().expect("snapshot");
+    assert_eq!(snapshot.format, HlsSegmentFormat::Ts);
+    assert_eq!(snapshot.segments.len(), 1);
+    assert_eq!(snapshot.segments[0].data.as_ref(), b"ts");
+    assert!(snapshot.playlist.contains("#EXT-X-VERSION:3\n"));
+    assert!(!snapshot.playlist.contains("#EXT-X-MAP"));
+}
+
+#[test]
+fn fmp4_init_change_drops_segments_cut_against_the_old_init() {
+    let store = test_store();
+    store.publish_fmp4_segment(
+        1.0,
+        Bytes::from_static(b"init-0"),
+        Bytes::from_static(b"media-0"),
+    );
+    store.publish_fmp4_segment(
+        1.0,
+        Bytes::from_static(b"init-1"),
+        Bytes::from_static(b"media-1"),
+    );
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.init_segment.as_deref(), Some(b"init-1".as_slice()));
+    assert_eq!(snapshot.segments.len(), 1);
+    assert_eq!(snapshot.segments[0].data.as_ref(), b"media-1");
+    assert_eq!(snapshot.segments[0].index, 1);
+    assert!(snapshot.playlist.contains("#EXT-X-MEDIA-SEQUENCE:1\n"));
+    assert!(
+        snapshot
+            .playlist
+            .contains("#EXT-X-DISCONTINUITY-SEQUENCE:1\n")
+    );
+    assert!(snapshot.playlist.contains("seg1.m4s"));
+    assert!(!snapshot.playlist.contains("seg0.m4s"));
+}
+
+#[test]
+fn clear_resets_fmp4_and_format_selection() {
+    let store = test_store();
+    store.publish_fmp4_segment(
+        1.0,
+        Bytes::from_static(b"init"),
+        Bytes::from_static(b"media"),
+    );
+    store.clear();
+    assert!(store.snapshot().is_none());
+    assert!(store.get_init_segment().is_none());
+
+    store.push_segment(1.0, Bytes::from_static(b"ts"));
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.format, HlsSegmentFormat::Ts);
+    assert!(snapshot.init_segment.is_none());
+    assert!(snapshot.playlist.contains("seg0.ts"));
+}

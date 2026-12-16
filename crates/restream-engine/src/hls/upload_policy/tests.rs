@@ -5,7 +5,7 @@ use bytes::Bytes;
 use proptest::prelude::*;
 
 use super::*;
-use crate::hls::{HlsSegmentSnapshot, HlsStoreSnapshot};
+use crate::hls::{HlsSegmentFormat, HlsSegmentSnapshot, HlsStoreSnapshot};
 
 fn snapshot(indices: std::ops::Range<u64>, duration: f64) -> HlsStoreSnapshot {
     HlsStoreSnapshot {
@@ -17,7 +17,20 @@ fn snapshot(indices: std::ops::Range<u64>, duration: f64) -> HlsStoreSnapshot {
                 data: Bytes::from(format!("store-{index}")),
             })
             .collect(),
+        format: HlsSegmentFormat::Ts,
+        init_segment: None,
     }
+}
+
+fn fmp4_snapshot(
+    indices: std::ops::Range<u64>,
+    duration: f64,
+    init: &'static [u8],
+) -> HlsStoreSnapshot {
+    let mut snapshot = snapshot(indices, duration);
+    snapshot.format = HlsSegmentFormat::Fmp4;
+    snapshot.init_segment = Some(Bytes::from_static(init));
+    snapshot
 }
 
 fn put(policy: &mut UploadPolicy, now: Instant) -> UploadRequest {
@@ -343,6 +356,7 @@ proptest! {
                 Next::Put(request) => {
                     prop_assert!(!stopped, "a request after a stop");
                     match &request.target {
+                        UploadTarget::Init => prop_assert!(false, "TS snapshot uploaded init"),
                         UploadTarget::Segment { sequence } => {
                             prop_assert!(!acknowledged.contains(sequence));
                             if let Some(highest) = highest_sent {
@@ -483,4 +497,203 @@ fn preserves_signed_query_for_path_style_uploads() {
 fn session_tokens_do_not_repeat_within_a_burst() {
     let tokens: HashSet<String> = (0..10_000).map(|_| upload_session_token()).collect();
     assert_eq!(tokens.len(), 10_000);
+}
+
+/// fMP4 uploads the init segment before the media segment it describes,
+/// uses the CMAF segment/init paths and content types, and advertises the
+/// init with EXT-X-VERSION:7 and EXT-X-MAP.
+#[test]
+fn fmp4_uploads_init_then_media_then_version7_map_playlist() {
+    let now = Instant::now();
+    let mut policy = UploadPolicy::new("r1".into());
+    policy.on_publish(&fmp4_snapshot(0..1, 2.0, b"init-0"), now);
+
+    let init = put(&mut policy, now);
+    assert_eq!(init.target, UploadTarget::Init);
+    assert_eq!(init.file_name, "r1-init.mp4");
+    assert_eq!(init.content_type, HLS_FMP4_INIT_CONTENT_TYPE);
+    assert_eq!(init.body, Bytes::from_static(b"init-0"));
+    assert_eq!(policy.next(now), Next::Wait(None));
+    ok(&mut policy, now);
+
+    let segment = put(&mut policy, now);
+    assert_eq!(segment.target, UploadTarget::Segment { sequence: 0 });
+    assert_eq!(segment.file_name, "r1-0.m4s");
+    assert_eq!(segment.content_type, HLS_FMP4_SEGMENT_CONTENT_TYPE);
+    assert_eq!(segment.body, Bytes::from("store-0"));
+    ok(&mut policy, now);
+
+    let playlist = put(&mut policy, now);
+    assert_eq!(playlist.content_type, HLS_PLAYLIST_CONTENT_TYPE);
+    let text = std::str::from_utf8(&playlist.body).unwrap();
+    assert!(text.contains("#EXT-X-VERSION:7\n"), "{text}");
+    assert!(text.contains("#EXT-X-MAP:URI=\"r1-init.mp4\"\n"), "{text}");
+    assert!(text.contains("#EXTINF:2.000,\nr1-0.m4s\n"), "{text}");
+    ok(&mut policy, now);
+
+    policy.on_publish(&fmp4_snapshot(1..2, 2.0, b"init-0"), now);
+    let next = put(&mut policy, now);
+    assert_eq!(next.target, UploadTarget::Segment { sequence: 1 });
+    assert_eq!(next.file_name, "r1-1.m4s");
+    ok(&mut policy, now);
+    let playlist = put(&mut policy, now);
+    let text = std::str::from_utf8(&playlist.body).unwrap();
+    assert_eq!(text.matches("#EXT-X-MAP:").count(), 1, "{text}");
+    assert!(
+        text.contains("r1-0.m4s") && text.contains("r1-1.m4s"),
+        "{text}"
+    );
+    ok(&mut policy, now);
+
+    policy.finish();
+    let end = put(&mut policy, now);
+    let text = std::str::from_utf8(&end.body).unwrap();
+    assert!(text.contains("#EXT-X-VERSION:7\n"), "{text}");
+    assert!(text.contains("#EXT-X-MAP:URI=\"r1-init.mp4\"\n"), "{text}");
+    assert!(text.ends_with("#EXT-X-ENDLIST\n"), "{text}");
+    ok(&mut policy, now);
+    assert_eq!(policy.next(now), Next::Stop(Stopped::Ended));
+}
+
+/// A changed init segment is uploaded under a new name before any media it
+/// describes; the playlist's map changes and no segment from the old init
+/// remains listed.
+#[test]
+fn a_changed_fmp4_init_is_uploaded_before_its_segment() {
+    let now = Instant::now();
+    let mut policy = UploadPolicy::new("r1".into());
+    policy.on_publish(&fmp4_snapshot(0..1, 2.0, b"init-0"), now);
+    put(&mut policy, now);
+    ok(&mut policy, now);
+    put(&mut policy, now);
+    ok(&mut policy, now);
+    put(&mut policy, now);
+    ok(&mut policy, now);
+
+    policy.on_publish(&fmp4_snapshot(1..2, 2.0, b"init-1"), now);
+    let init = put(&mut policy, now);
+    assert_eq!(init.target, UploadTarget::Init);
+    assert_eq!(init.file_name, "r1-init-1.mp4");
+    assert_eq!(init.body, Bytes::from_static(b"init-1"));
+    ok(&mut policy, now);
+
+    let segment = put(&mut policy, now);
+    assert_eq!(segment.file_name, "r1-1.m4s");
+    ok(&mut policy, now);
+
+    let playlist = put(&mut policy, now);
+    let text = std::str::from_utf8(&playlist.body).unwrap();
+    assert!(text.contains("#EXT-X-MAP:URI=\"r1-init.mp4\"\n"), "{text}");
+    assert!(
+        text.contains("#EXT-X-MAP:URI=\"r1-init-1.mp4\"\n"),
+        "{text}"
+    );
+    assert!(text.contains("#EXT-X-DISCONTINUITY\n"), "{text}");
+    assert!(!text.contains("#EXT-X-DISCONTINUITY-SEQUENCE:"), "{text}");
+    assert!(text.contains("r1-0.m4s"), "{text}");
+    assert!(text.contains("r1-1.m4s"), "{text}");
+    assert_eq!(text.matches("#EXT-X-MAP:").count(), 2, "{text}");
+}
+
+#[test]
+fn fmp4_window_advance_reports_discontinuity_sequence() {
+    let now = Instant::now();
+    let mut policy = UploadPolicy::new("r1".into());
+    policy.on_publish(&fmp4_snapshot(0..1, 2.0, b"init-0"), now);
+    put(&mut policy, now);
+    ok(&mut policy, now);
+    put(&mut policy, now);
+    ok(&mut policy, now);
+    put(&mut policy, now);
+    ok(&mut policy, now);
+
+    policy.on_publish(&fmp4_snapshot(1..2, 2.0, b"init-1"), now);
+    put(&mut policy, now); // init-1
+    ok(&mut policy, now);
+    let segment = put(&mut policy, now);
+    assert_eq!(segment.target, UploadTarget::Segment { sequence: 1 });
+    ok(&mut policy, now);
+    put(&mut policy, now);
+    ok(&mut policy, now);
+
+    for index in 2..3u64 {
+        policy.on_publish(&fmp4_snapshot(index..index + 1, 2.0, b"init-1"), now);
+        let segment = put(&mut policy, now);
+        assert_eq!(segment.target, UploadTarget::Segment { sequence: index });
+        ok(&mut policy, now);
+        put(&mut policy, now);
+        ok(&mut policy, now);
+    }
+    policy.on_publish(&fmp4_snapshot(3..4, 2.0, b"init-1"), now);
+    let segment = put(&mut policy, now);
+    assert_eq!(segment.target, UploadTarget::Segment { sequence: 3 });
+    ok(&mut policy, now);
+    let playlist = put(&mut policy, now);
+    let text = std::str::from_utf8(&playlist.body).unwrap();
+    assert!(text.contains("#EXT-X-DISCONTINUITY-SEQUENCE:1\n"), "{text}");
+    assert!(!text.contains("#EXT-X-DISCONTINUITY\n"), "{text}");
+    assert!(text.contains("r1-1.m4s"), "{text}");
+    assert!(text.contains("r1-2.m4s"), "{text}");
+    assert!(text.contains("r1-3.m4s"), "{text}");
+    assert!(!text.contains("r1-0.m4s"), "{text}");
+    assert_eq!(text.matches("#EXT-X-MAP:").count(), 1, "{text}");
+}
+
+/// A late acknowledgement of the replaced init must not mark the new init
+/// acknowledged or let media upload under it.
+#[test]
+fn a_stale_init_ack_does_not_acknowledge_a_changed_init() {
+    let now = Instant::now();
+    let mut policy = UploadPolicy::new("r1".into());
+    policy.on_publish(&fmp4_snapshot(0..1, 2.0, b"init-0"), now);
+    let old = put(&mut policy, now);
+    assert_eq!(old.target, UploadTarget::Init);
+    assert_eq!(old.file_name, "r1-init.mp4");
+
+    policy.on_publish(&fmp4_snapshot(1..2, 2.0, b"init-1"), now);
+    assert_eq!(policy.next(now), Next::Wait(None));
+    assert!(matches!(
+        policy.on_result(UploadOutcome::Status(200), now),
+        Some(ResultEffect::Acknowledged { .. })
+    ));
+
+    let init = put(&mut policy, now);
+    assert_eq!(init.target, UploadTarget::Init);
+    assert_eq!(init.file_name, "r1-init-1.mp4");
+    assert_eq!(init.body, Bytes::from_static(b"init-1"));
+    ok(&mut policy, now);
+
+    let segment = put(&mut policy, now);
+    assert_eq!(segment.target, UploadTarget::Segment { sequence: 1 });
+    assert_eq!(segment.file_name, "r1-1.m4s");
+}
+
+/// A failed init upload is retried like a request; no media or playlist is
+/// sent until the init is acknowledged.
+#[test]
+fn fmp4_init_retry_blocks_media_until_acknowledged() {
+    let now = Instant::now();
+    let mut policy = UploadPolicy::new("r1".into());
+    policy.on_publish(&fmp4_snapshot(0..1, 2.0, b"init-0"), now);
+    let init = put(&mut policy, now);
+    assert_eq!(init.target, UploadTarget::Init);
+    assert_eq!(
+        policy.on_result(UploadOutcome::Status(503), now),
+        Some(ResultEffect::WillRetry { attempts: 1 })
+    );
+    let Next::Wait(Some(until)) = policy.next(now) else {
+        panic!("expected retry backoff");
+    };
+    let retry = put(&mut policy, until);
+    assert_eq!(retry.target, UploadTarget::Init);
+    assert_eq!(retry.file_name, "r1-init.mp4");
+    assert!(retry.fresh_connection);
+    let Some(ResultEffect::Acknowledged { .. }) =
+        policy.on_result(UploadOutcome::Status(200), until)
+    else {
+        panic!("init retry should be acknowledged");
+    };
+    let segment = put(&mut policy, until);
+    assert_eq!(segment.target, UploadTarget::Segment { sequence: 0 });
+    assert_eq!(segment.file_name, "r1-0.m4s");
 }

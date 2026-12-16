@@ -54,7 +54,7 @@ pub fn hls_put_feed_id(pipeline_id: &str) -> FeedId {
     FeedId::new(format!("hls:{pipeline_id}"))
 }
 
-type Shared = (Arc<HlsStore>, Arc<rustls::ClientConfig>);
+type Shared = (Arc<HlsStore>, crate::egress::tls::TrustRootHandle);
 
 /// A factory building one shard's backend on the shard's own thread (the
 /// Compio runtime is thread-affine).
@@ -93,10 +93,10 @@ impl MediaEngine {
         let candidate_store = store.clone();
         let candidate = tokio::task::spawn_blocking(move || {
             let config = &engine_config.egress_fabric;
-            let client_config = crate::egress::tls::resolve_client_config(
+            let client_config = crate::egress::tls::resolve_trust_roots(
                 engine_config.rtmps_extra_trust_roots_pem_path.as_deref(),
             )
-            .map_err(HlsPutFabricEnsureError::TrustRoots)?;
+            .map_err(|error| HlsPutFabricEnsureError::TrustRoots(error.to_string()))?;
             let shard_config = EgressShardConfig::from_fabric(config);
             let shared: Shared = (candidate_store, client_config);
             let max_events = config.tcp_poller_max_events;
@@ -151,6 +151,12 @@ impl MediaEngine {
         feed_id: &FeedId,
         command: EgressCommand,
     ) -> Result<ManagerCommandOutcome, HlsPutFabricDispatchError> {
+        if matches!(command, EgressCommand::Add(_) | EgressCommand::Update(_)) {
+            Self::refresh_hls_put_trust_roots(
+                self.config.rtmps_extra_trust_roots_pem_path.as_deref(),
+            )
+            .await;
+        }
         let (runtime, shared) = {
             let registry = self.fabric.hls_put.lock().await;
             let runtime = registry.runtimes.get(feed_id).cloned().ok_or_else(|| {
@@ -204,6 +210,8 @@ impl MediaEngine {
     /// refuses by), and replace a panicked shard, releasing its outputs to
     /// retry (see `EgressFabricRuntime::rescale`), on an otherwise quiet feed.
     pub async fn resize_hls_put_fabrics(&self) {
+        Self::refresh_hls_put_trust_roots(self.config.rtmps_extra_trust_roots_pem_path.as_deref())
+            .await;
         let inputs: Vec<_> = {
             let registry = self.fabric.hls_put.lock().await;
             registry
@@ -223,6 +231,23 @@ impl MediaEngine {
             runtime.try_observe(move |runtime| {
                 Self::rescale_hls_put_fabric(&config, &id, runtime, inputs, ResizeReason::Observe);
             });
+        }
+    }
+
+    /// Reads a configured PEM path on the blocking pool so a live shard's
+    /// shared handle observes a valid file change before its next new TLS
+    /// connection. Never runs on a shard thread; an unreadable update keeps
+    /// the last-known-good roots inside the shared cache.
+    async fn refresh_hls_put_trust_roots(path: Option<&str>) {
+        let Some(path) = path else { return };
+        if let Err(error) = crate::egress::tls::resolve_trust_roots_async(Some(path)).await
+            && !error.already_warned()
+        {
+            tracing::warn!(
+                path,
+                error = %error,
+                "hls put fabric TLS extra trust roots refresh failed"
+            );
         }
     }
 

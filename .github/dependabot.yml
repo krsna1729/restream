@@ -4,8 +4,7 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
       time: "01:00"
       timezone: "Asia/Kolkata"
     open-pull-requests-limit: 10
@@ -22,8 +21,7 @@ updates:
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
       time: "01:15"
       timezone: "Asia/Kolkata"
     open-pull-requests-limit: 10
@@ -49,8 +47,7 @@ updates:
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
       time: "01:30"
       timezone: "Asia/Kolkata"
     open-pull-requests-limit: 10
@@ -67,8 +64,7 @@ updates:
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
       time: "01:45"
       timezone: "Asia/Kolkata"
     open-pull-requests-limit: 5

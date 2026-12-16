@@ -17,6 +17,7 @@ mod panic;
 struct Seen {
     method: String,
     target: String,
+    content_type: String,
     body: Vec<u8>,
     connection: usize,
 }
@@ -89,6 +90,11 @@ fn serve(
             words.next().unwrap().to_string(),
             words.next().unwrap().to_string(),
         );
+        let content_type = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Type: "))
+            .unwrap_or("")
+            .to_string();
         let length: usize = head
             .lines()
             .find_map(|line| line.strip_prefix("Content-Length: "))
@@ -107,6 +113,7 @@ fn serve(
             seen.push(Seen {
                 method,
                 target: target.clone(),
+                content_type,
                 body,
                 connection,
             });
@@ -151,6 +158,29 @@ fn start_output_with(
 ) -> Output {
     let store = Arc::new(HlsStore::new());
     store.push_segment(1.5, first_segment);
+    start_output_store(url, client_config, store)
+}
+
+fn start_fmp4_output(port: u16) -> Output {
+    let store = Arc::new(HlsStore::new());
+    store.publish_fmp4_segment(
+        1.5,
+        Bytes::from_static(b"init-0"),
+        Bytes::from_static(b"media-0"),
+    );
+    start_output_store(
+        format!("http://127.0.0.1:{port}/live/out.m3u8"),
+        crate::egress::tls::rustls_client_config(),
+        store,
+    )
+}
+
+fn start_output_store(
+    url: String,
+    client_config: impl Into<crate::egress::tls::TrustRootHandle>,
+    store: Arc<HlsStore>,
+) -> Output {
+    let client_config = client_config.into();
     let config = EgressShardConfig::new(16, 4, 4, 4, Duration::from_millis(5)).unwrap();
     let backend_store = store.clone();
     let handle = EgressShardHandle::spawn_with(ShardId::new(0), config, move || {
@@ -236,6 +266,86 @@ fn a_session_uploads_on_one_connection_and_ends_with_endlist() {
         "one persistent connection"
     );
     assert!(output.bytes_sent.load(Ordering::Relaxed) >= 23);
+    assert!(!output.terminated.load(Ordering::Relaxed));
+    assert!(!output.handle.shutdown_and_join().panicked);
+}
+
+/// fMP4 on a real shard: init before media, EXT-X-VERSION:7 + EXT-X-MAP,
+/// CMAF content types/extensions, one persistent connection and an end
+/// playlist that repeats the map.
+#[test]
+fn an_fmp4_session_uploads_init_media_and_version7_map_on_one_connection() {
+    let origin = Origin::start(|_, _| (200, false));
+    let output = start_fmp4_output(origin.port);
+
+    let seen = origin.wait_for("init, media and playlist", |seen| seen.len() >= 3);
+    assert!(seen[0].target.ends_with("-init.mp4"), "{seen:?}");
+    assert!(seen[1].target.ends_with("-0.m4s"), "{seen:?}");
+    assert_eq!(seen[2].target, "/live/out.m3u8");
+    assert_eq!(
+        seen[0].content_type,
+        crate::hls::upload_policy::HLS_FMP4_INIT_CONTENT_TYPE
+    );
+    assert_eq!(seen[0].body, b"init-0");
+    assert_eq!(
+        seen[1].content_type,
+        crate::hls::upload_policy::HLS_FMP4_SEGMENT_CONTENT_TYPE
+    );
+    assert_eq!(seen[1].body, b"media-0");
+    assert_eq!(
+        seen[2].content_type,
+        crate::hls::upload_policy::HLS_PLAYLIST_CONTENT_TYPE
+    );
+    let init_name = seen[0].target.rsplit('/').next().unwrap().to_string();
+    let playlist = std::str::from_utf8(&seen[2].body).unwrap();
+    assert!(playlist.contains("#EXT-X-VERSION:7\n"), "{playlist}");
+    assert!(
+        playlist.contains(&format!("#EXT-X-MAP:URI=\"{init_name}\"\n")),
+        "{playlist}"
+    );
+    assert!(playlist.contains("-0.m4s\n"), "{playlist}");
+
+    output.store.publish_fmp4_segment(
+        1.5,
+        Bytes::from_static(b"init-0"),
+        Bytes::from_static(b"media-1"),
+    );
+    output.handle.try_send(EgressCommand::FeedWake).unwrap();
+    let seen = origin.wait_for("second fMP4 media and playlist", |seen| seen.len() >= 5);
+    assert!(seen[3].target.ends_with("-1.m4s"), "{seen:?}");
+    assert_eq!(seen[3].body, b"media-1");
+    assert_eq!(seen[4].target, "/live/out.m3u8");
+    let playlist = std::str::from_utf8(&seen[4].body).unwrap();
+    assert_eq!(playlist.matches("#EXT-X-MAP:").count(), 1, "{playlist}");
+    assert!(playlist.contains("-0.m4s\n"), "{playlist}");
+    assert!(playlist.contains("-1.m4s\n"), "{playlist}");
+    assert_eq!(
+        seen.iter()
+            .filter(|request| request.target.ends_with("-init.mp4"))
+            .count(),
+        1,
+        "the init is uploaded once: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .all(|request| request.connection == seen[0].connection),
+        "one persistent connection"
+    );
+
+    output
+        .handle
+        .try_send(EgressCommand::Remove(OutputId::new("out-hls")))
+        .unwrap();
+    let seen = origin.wait_for("fMP4 end playlist", |seen| {
+        seen.last()
+            .is_some_and(|last| last.body.ends_with(b"#EXT-X-ENDLIST\n"))
+    });
+    let end = std::str::from_utf8(&seen.last().unwrap().body).unwrap();
+    assert!(end.contains("#EXT-X-VERSION:7\n"), "{end}");
+    assert!(
+        end.contains(&format!("#EXT-X-MAP:URI=\"{init_name}\"\n")),
+        "{end}"
+    );
     assert!(!output.terminated.load(Ordering::Relaxed));
     assert!(!output.handle.shutdown_and_join().panicked);
 }
@@ -605,17 +715,27 @@ fn the_shard_timer_follows_the_earliest_live_deadline() {
 /// and a client config that trusts only that certificate (through the
 /// production extra-roots path).
 fn tls_origin() -> (Origin, Arc<rustls::ClientConfig>) {
-    use rustls::pki_types::PrivatePkcs8KeyDer;
-    let cert_key = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
-    let pem = std::env::temp_dir().join(format!(
-        "restream-hls-tls-origin-{}.pem",
-        std::process::id()
+    let (origin, pem) = tls_origin_with_cert();
+    let path = std::env::temp_dir().join(format!(
+        "restream-hls-tls-origin-{}-{}.pem",
+        std::process::id(),
+        NEXT_TLS_ORIGIN_FILE.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::write(&pem, cert_key.cert.pem()).unwrap();
+    std::fs::write(&path, &pem).unwrap();
     let client_config = crate::egress::tls::client_config::rustls_client_config_with_extra_roots(
-        pem.to_str().unwrap(),
+        path.to_str().unwrap(),
     )
     .unwrap();
+    let _ = std::fs::remove_file(&path);
+    (origin, client_config)
+}
+
+static NEXT_TLS_ORIGIN_FILE: AtomicU64 = AtomicU64::new(0);
+
+fn tls_origin_with_cert() -> (Origin, Vec<u8>) {
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    let cert_key = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let cert_pem = cert_key.cert.pem().into_bytes();
     let server_config = Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
@@ -644,7 +764,7 @@ fn tls_origin() -> (Origin, Arc<rustls::ClientConfig>) {
             });
         }
     });
-    (Origin { port, seen }, client_config)
+    (Origin { port, seen }, cert_pem)
 }
 
 /// A segment several times the 64 KiB transmit staging bound goes out in
@@ -682,4 +802,62 @@ fn an_https_segment_larger_than_the_staging_bound_arrives_whole() {
     assert!(uploaded.body == segment, "the segment arrived altered");
     assert!(!output.terminated.load(Ordering::Relaxed));
     let _ = output.handle.try_send(EgressCommand::Shutdown);
+}
+
+/// A live shard's TLS connections read the shared trust-root handle at leaf
+/// activation: replacing a valid PEM file and refreshing the cache changes
+/// the CA accepted by a new output's connection without replacing the shard,
+/// while the already-open connection keeps the handshake it made.
+#[test]
+fn a_live_tls_shard_uses_reloaded_roots_for_new_connections() {
+    use rustls::{CipherSuite, ProtocolVersion};
+    if ![
+        CipherSuite::TLS13_AES_128_GCM_SHA256,
+        CipherSuite::TLS13_AES_256_GCM_SHA384,
+    ]
+    .into_iter()
+    .any(|suite| crate::egress::tls::ktls::supports(ProtocolVersion::TLSv1_3, suite))
+    {
+        return;
+    }
+    let (origin_a, pem_a) = tls_origin_with_cert();
+    let (origin_b, pem_b) = tls_origin_with_cert();
+    let path = std::env::temp_dir().join(format!(
+        "restream-hls-tls-reload-{}-{}.pem",
+        std::process::id(),
+        NEXT_TLS_ORIGIN_FILE.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&path, &pem_a).unwrap();
+    let handle = crate::egress::tls::resolve_trust_roots(Some(path.to_str().unwrap())).unwrap();
+    let store = Arc::new(HlsStore::new());
+    store.push_segment(1.5, Bytes::from_static(b"segment-zero"));
+    let output = start_output_store(
+        format!("https://127.0.0.1:{}/live/out.m3u8", origin_a.port),
+        handle,
+        store,
+    );
+    origin_a.wait_for("first TLS upload", |seen| !seen.is_empty());
+
+    std::fs::write(&path, &pem_b).unwrap();
+    crate::egress::tls::resolve_trust_roots(Some(path.to_str().unwrap())).unwrap();
+    let spec = OutputSpec {
+        id: OutputId::new("out-reloaded"),
+        generation: 1,
+        feed: FeedId::new("hls:pipe"),
+        protocol: ProtocolSpec::HlsPut {
+            url: format!("https://127.0.0.1:{}/live/out-reloaded.m3u8", origin_b.port),
+        },
+        policy: LeafPolicy::default(),
+        progress: EgressProgressSink::default(),
+    };
+    output.handle.try_send(EgressCommand::Add(spec)).unwrap();
+    origin_b.wait_for("reloaded-roots TLS upload", |seen| !seen.is_empty());
+    let _ = output
+        .handle
+        .try_send(EgressCommand::Remove(OutputId::new("out-reloaded")));
+    let _ = output
+        .handle
+        .try_send(EgressCommand::Remove(OutputId::new("out-hls")));
+    let _ = output.handle.shutdown_and_join();
+    let _ = std::fs::remove_file(&path);
 }

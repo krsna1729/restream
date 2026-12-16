@@ -4,7 +4,8 @@
 //! shapes) and how to react is [`crate::hls::upload_policy`]; this module is
 //! the transport and the egress status reporting.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
@@ -34,42 +35,127 @@ const HLS_UPLOAD_USER_AGENT: &str = concat!("Restream / restream / ", env!("CARG
 /// no idle connections: every request on it opens a new connection and
 /// resolves the host again. It serves retries, which Akamai asks to
 /// re-resolve, and `HLS_UPLOAD_AVOID_POOL` after any failure, until the
-/// pooled connection to the failing node has idled out.
+/// pooled connection to the failing node has idled out. The cache entry
+/// remembers its rustls config so a changed trust-root set rebuilds both
+/// clients (dropping the old pools) instead of reusing a stale handshake.
 struct HlsUploadClients {
+    tls: Arc<rustls::ClientConfig>,
+    generation: u64,
     pooled: Client,
     fresh: Client,
 }
 
-static HLS_UPLOAD_CLIENTS: OnceLock<HlsUploadClients> = OnceLock::new();
-
-/// Built once, with the egress TLS configuration the RTMPS and HLS fabric
-/// paths use (`egress::tls::resolve_client_config`: webpki roots plus
-/// `RESTREAM_RTMPS_EXTRA_TRUST_ROOTS_PEM`, the same cipher suites), so both
-/// HLS transports trust the same CAs and negotiate the same TLS.
-fn hls_upload_clients(extra_trust_roots_pem_path: Option<&str>) -> &'static HlsUploadClients {
-    HLS_UPLOAD_CLIENTS.get_or_init(|| {
-        let tls = crate::egress::tls::resolve_client_config(extra_trust_roots_pem_path)
-            .unwrap_or_else(|error| {
-                warn!(error = %error, "HLS upload TLS extra trust roots unusable; using the default roots");
-                crate::egress::tls::rustls_client_config()
-            });
-        let build = |fresh: bool| {
-            let mut builder = restream_http::client_builder_with_tls((*tls).clone())
-                .user_agent(HLS_UPLOAD_USER_AGENT);
-            if fresh {
-                builder = builder.pool_max_idle_per_host(0);
-            }
-            builder.build().unwrap_or_else(|error| {
-                warn!(error = %error, "HLS upload client build failed; using a default client");
-                restream_http::client()
-            })
-        };
-        HlsUploadClients {
-            pooled: build(false),
-            fresh: build(true),
-        }
-    })
+#[derive(Default)]
+struct HlsUploadClientCache {
+    default: Option<Arc<HlsUploadClients>>,
+    by_path: HashMap<String, Arc<HlsUploadClients>>,
 }
+
+static HLS_UPLOAD_CLIENTS: LazyLock<Mutex<HlsUploadClientCache>> =
+    LazyLock::new(|| Mutex::new(HlsUploadClientCache::default()));
+
+fn build_hls_upload_clients(tls: Arc<rustls::ClientConfig>, generation: u64) -> HlsUploadClients {
+    let build_tls = tls.clone();
+    let build = move |fresh: bool| {
+        let mut builder = restream_http::client_builder_with_tls((*build_tls).clone())
+            .user_agent(HLS_UPLOAD_USER_AGENT);
+        if fresh {
+            builder = builder.pool_max_idle_per_host(0);
+        }
+        builder.build().unwrap_or_else(|error| {
+            warn!(error = %error, "HLS upload client build failed; using a default client");
+            restream_http::client()
+        })
+    };
+    HlsUploadClients {
+        tls,
+        generation,
+        pooled: build(false),
+        fresh: build(true),
+    }
+}
+
+/// Uses the egress TLS cache (`egress::tls`, the same bounded PEM policy,
+/// reload and cipher suites as the RTMPS and HLS fabric paths), reading a
+/// configured PEM path on the blocking pool before selecting the matching
+/// pooled and fresh Reqwest clients. A path/content change rebuilds both
+/// clients; an unchanged config reuses them. Different configured paths and
+/// the no-extra-roots default have separate cache entries.
+async fn hls_upload_clients(extra_trust_roots_pem_path: Option<&str>) -> Arc<HlsUploadClients> {
+    let (tls, generation) = match crate::egress::tls::resolve_trust_roots_async(
+        extra_trust_roots_pem_path,
+    )
+    .await
+    {
+        Ok(handle) => handle.config_and_generation(),
+        Err(error) => {
+            if !error.already_warned() {
+                warn!(error = %error, "HLS upload TLS extra trust roots unusable; using the default roots");
+            }
+            crate::egress::tls::default_trust_roots_handle().config_and_generation()
+        }
+    };
+    after_resolve(extra_trust_roots_pem_path.unwrap_or(""));
+    let Some(path) = extra_trust_roots_pem_path else {
+        let mut cache = restream_sync::lock::lock(&HLS_UPLOAD_CLIENTS);
+        if let Some(existing) = cache.default.as_ref()
+            && Arc::ptr_eq(&existing.tls, &tls)
+        {
+            return existing.clone();
+        }
+        let built = Arc::new(build_hls_upload_clients(tls, generation));
+        cache.default = Some(built.clone());
+        return built;
+    };
+    {
+        let cache = restream_sync::lock::lock(&HLS_UPLOAD_CLIENTS);
+        if let Some(existing) = cache.by_path.get(path)
+            && (existing.generation > generation
+                || (existing.generation == generation && Arc::ptr_eq(&existing.tls, &tls)))
+        {
+            return existing.clone();
+        }
+    }
+    let built = Arc::new(build_hls_upload_clients(tls, generation));
+    let mut cache = restream_sync::lock::lock(&HLS_UPLOAD_CLIENTS);
+    if let Some(existing) = cache.by_path.get(path)
+        && (existing.generation > built.generation
+            || (existing.generation == built.generation && Arc::ptr_eq(&existing.tls, &built.tls)))
+    {
+        return existing.clone();
+    }
+    cache.by_path.insert(path.to_owned(), built.clone());
+    built
+}
+
+#[cfg(test)]
+type AfterResolveHook = Box<dyn FnOnce(&str) + Send>;
+
+#[cfg(test)]
+static AFTER_RESOLVE: Mutex<Option<(String, AfterResolveHook)>> = Mutex::new(None);
+
+#[cfg(test)]
+fn set_after_resolve_hook(path: &str, hook: impl FnOnce(&str) + Send + 'static) {
+    *restream_sync::lock::lock(&AFTER_RESOLVE) = Some((path.to_owned(), Box::new(hook)));
+}
+
+#[cfg(test)]
+fn after_resolve(path: &str) {
+    let hook = {
+        let mut slot = restream_sync::lock::lock(&AFTER_RESOLVE);
+        if slot.as_ref().is_some_and(|(expected, _)| expected == path) {
+            slot.take().map(|(_, hook)| hook)
+        } else {
+            None
+        }
+    };
+    if let Some(hook) = hook {
+        hook(path);
+    }
+}
+
+#[cfg(not(test))]
+fn after_resolve(_path: &str) {}
 
 /// Reqwest's default idle timeout for pooled connections: after a failure an
 /// output stays on fresh connections this long, so its next first attempt
@@ -251,7 +337,7 @@ async fn put_request(
     } else {
         HLS_UPLOAD_REQUEST_TIMEOUT
     };
-    let clients = hls_upload_clients(report.engine.hls_upload_trust_roots());
+    let clients = hls_upload_clients(report.engine.hls_upload_trust_roots()).await;
     let client = if request.fresh_connection || avoid_pool {
         &clients.fresh
     } else {
@@ -394,7 +480,9 @@ impl Report<'_> {
 fn object_url(playlist_url: &Url, request: &UploadRequest) -> Url {
     match request.target {
         UploadTarget::Playlist { .. } => playlist_url.clone(),
-        UploadTarget::Segment { .. } => derive_hls_upload_url(playlist_url, &request.file_name),
+        UploadTarget::Init | UploadTarget::Segment { .. } => {
+            derive_hls_upload_url(playlist_url, &request.file_name)
+        }
     }
 }
 

@@ -41,8 +41,8 @@ Run them through the [release runbook](release-runbook.md). Changing a
 scanner, asset or smoke test is a script and CI change, not a docs change.
 SBOMs and packages are build outputs; do not commit them.
 Cargo deny checks dependency advisories, licenses, bans and sources on pull
-requests; the full SBOM scan remains scheduled. Require Cargo deny and the CI
-correctness checks in branch protection before merge.
+requests; the full SBOM scan runs weekly on a schedule. Require Cargo deny and
+the CI correctness checks in branch protection before merge.
 
 The scheduled SBOM workflow distinguishes scanner execution errors from
 findings: execution errors fail the step, and missing/malformed JSON or SARIF

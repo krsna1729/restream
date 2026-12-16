@@ -538,3 +538,56 @@ async fn a_busy_feed_cannot_block_periodic_recovery_of_a_quiet_sibling() {
     held.await.unwrap().unwrap().unwrap();
     assert_eq!(engine.shutdown_all_sink_fabric_runtimes().await, 2);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn malformed_initial_trust_path_fails_rtmp_and_hls_fabric_construction() {
+    let (dir, path) = tokio::task::spawn_blocking(|| {
+        let sequence = NEXT_TRUST_FILE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "restream-fabric-malformed-{}-{sequence}",
+            std::process::id(),
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("malformed.pem");
+        fs::write(
+            &path,
+            b"-----BEGIN CERTIFICATE-----\nnot-base64\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        (dir, path)
+    })
+    .await
+    .unwrap();
+    let engine = Arc::new(MediaEngine::new_with_config(Arc::new(EngineConfig {
+        rtmps_extra_trust_roots_pem_path: Some(path.to_str().unwrap().to_owned()),
+        ..EngineConfig::default()
+    })));
+    let rtmp_feed = RingFeed::new(
+        Arc::new(restream_sync::RingBuffer::new(8)),
+        Arc::new(FeedEpoch::new()),
+    );
+    let rtmp_error = engine
+        .retain_rtmp_fabric_runtime(FeedId::new("malformed-rtmp"), &rtmp_feed)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&rtmp_error, RtmpFabricEnsureError::TrustRoots(message)
+            if message.contains("failed to parse")),
+        "unexpected RTMP error: {rtmp_error:?}"
+    );
+    let hls_store = Arc::new(HlsStore::new());
+    let hls_error = engine
+        .retain_hls_put_fabric_runtime(FeedId::new("malformed-hls"), &hls_store)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&hls_error, HlsPutFabricEnsureError::TrustRoots(message)
+            if message.contains("failed to parse")),
+        "unexpected HLS error: {hls_error:?}"
+    );
+    tokio::task::spawn_blocking(move || {
+        let _ = fs::remove_dir_all(dir);
+    })
+    .await
+    .unwrap();
+}

@@ -45,7 +45,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock};
 use tokio_util::sync::CancellationToken;
@@ -225,10 +225,10 @@ pub struct RtmpFabricRegistry {
     /// `cached_oldest` counter is per-reader), hence storing a dedicated
     /// instance rather than reusing another reader.
     pub(crate) feeds: HashMap<FeedId, crate::egress::journal::RingFeed>,
-    /// The RTMPS trust-root config resolved once at creation time
-    /// (`resolve_rtmps_client_config` parses PEM files — not something to
-    /// redo on every rescale call), reused for any shard grown later.
-    pub(crate) rtmps_client_configs: HashMap<FeedId, Arc<rustls::ClientConfig>>,
+    /// The RTMPS trust-root handle resolved at creation time, reused for any
+    /// shard grown later. The shared cache refreshes the handle off-worker, so
+    /// shards grown later and new leaf connections see the latest roots.
+    pub(crate) rtmps_client_configs: HashMap<FeedId, crate::egress::tls::TrustRootHandle>,
 }
 
 impl RtmpFabricRegistry {
@@ -328,12 +328,13 @@ pub struct HlsPutFabricRegistry {
     pub(crate) active_outputs: HashMap<FeedId, u64>,
     /// One store publication wake subscription per runtime; dropped on release.
     pub(crate) feed_wakes: HashMap<FeedId, FeedWakeSubscription>,
-    /// The store and TLS client config every shard of the runtime shares.
+    /// The store and shared TLS trust-root handle every shard of the runtime
+    /// shares.
     pub(crate) shared: HashMap<
         FeedId,
         (
             std::sync::Arc<crate::hls::HlsStore>,
-            std::sync::Arc<rustls::ClientConfig>,
+            crate::egress::tls::TrustRootHandle,
         ),
     >,
 }
@@ -516,13 +517,46 @@ impl FileIngestRegistry {
     }
 }
 
+/// One OS thread registered with the engine. The listener that owns a
+/// successful start can take and join its handle before returning, while a
+/// concurrent engine shutdown can still drain and join it if it gets there
+/// first.
+pub struct RegisteredOsThread {
+    handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    running: AtomicBool,
+}
+
+impl RegisteredOsThread {
+    pub(crate) fn new(handle: std::thread::JoinHandle<()>) -> Self {
+        Self {
+            handle: std::sync::Mutex::new(Some(handle)),
+            running: AtomicBool::new(true),
+        }
+    }
+
+    pub(crate) fn take_handle(&self) -> Option<std::thread::JoinHandle<()>> {
+        restream_sync::lock::lock(&self.handle).take()
+    }
+
+    pub(crate) fn mark_stopped(&self) {
+        self.running.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        match restream_sync::lock::lock(&self.handle).as_ref() {
+            Some(handle) => !handle.is_finished(),
+            None => self.running.load(Ordering::Acquire),
+        }
+    }
+}
+
 pub struct RuntimeInfra {
     pub listener_stats: Arc<ListenerSocketStats>,
     pub rtmp_listener_stats: Arc<RtmpListenerStats>,
     /// Restarts of the MoQ ingest listener after it ended without a
     /// shutdown request.
     pub moq_listener_restarts: std::sync::atomic::AtomicU64,
-    pub os_threads: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+    pub os_threads: std::sync::Mutex<Vec<Arc<RegisteredOsThread>>>,
     pub listener_shutdowns: std::sync::Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
     pub sender_semaphore: Arc<tokio::sync::Semaphore>,
     pub external_ffmpeg_semaphore: Arc<tokio::sync::Semaphore>,

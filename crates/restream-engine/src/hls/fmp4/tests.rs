@@ -12,7 +12,7 @@ use shiguredo_mp4::{
 
 use super::codec::{
     BufferedSample, VIDEO_TIMESCALE, build_h264_sample_entry_from_flv_sequence_header,
-    build_h264_sample_entry_from_video_packet, build_mux_samples, is_flv_avc_sequence_header,
+    build_h264_sample_entry_from_video_packet, build_mux_samples_at, is_flv_avc_sequence_header,
     rescale_ms, sample_entry_codec_string,
 };
 use super::rendition::VideoRenditionState;
@@ -23,6 +23,8 @@ use crate::engine::MediaEngine;
 use crate::hls::HlsConfig;
 use restream_core::metadata::{AudioMeta, VideoMeta};
 use restream_core::{MediaPacket, MediaType, PayloadFormat};
+
+mod audio_egress;
 
 #[tokio::test]
 async fn input_preview_resolves_late_join_sequence_headers_from_input_session() {
@@ -536,6 +538,47 @@ fn hevc_sources_package_as_hvc1_fmp4_that_ffmpeg_decodes() {
 }
 
 #[test]
+fn hls_store_sink_packages_avc1_and_hvc1_init_with_media() {
+    for (codec, sample_entry) in [("h264", "avc1"), ("h265", "hvc1")] {
+        let (video, audio, packets) =
+            crate::test_fixtures::primary_av_packets_for_codec(codec).expect("fixture packets");
+        let has_audio = !audio.is_empty();
+        let store = crate::hls::HlsStore::new();
+        let mut renditions = Renditions::new_muxed(video, None, audio, None, &store);
+        for packet in &packets {
+            renditions.push(packet, &store, "fmp4-egress-sink", 0);
+        }
+        renditions.flush_final(&store, "fmp4-egress-sink");
+
+        let snapshot = store.snapshot().expect("snapshot");
+        assert_eq!(snapshot.format, crate::hls::HlsSegmentFormat::Fmp4);
+        let init = snapshot.init_segment.as_ref().expect("init segment");
+        assert!(
+            init.windows(4).any(|kind| kind == sample_entry.as_bytes()),
+            "{codec}: init missing {sample_entry}"
+        );
+        if has_audio {
+            assert!(
+                init.windows(4).any(|kind| kind == b"mp4a"),
+                "{codec}: muxed init missing the AAC sample entry"
+            );
+        }
+        let media = &snapshot.segments.first().expect("media segment").data;
+        assert!(media.windows(4).any(|kind| kind == b"moof"));
+        assert!(media.windows(4).any(|kind| kind == b"mdat"));
+        if has_audio {
+            assert!(
+                media.windows(4).filter(|kind| *kind == b"traf").count() >= 2,
+                "{codec}: muxed media segment must carry video and audio traf"
+            );
+        }
+        assert!(snapshot.playlist.contains("#EXT-X-VERSION:7\n"));
+        assert!(snapshot.playlist.contains("#EXT-X-MAP:URI=\"init.mp4\"\n"));
+        assert!(snapshot.playlist.contains("seg0.m4s"));
+    }
+}
+
+#[test]
 fn loom_publish_model_never_exposes_segment_without_init() {
     loom::model(|| {
         #[derive(Default)]
@@ -568,7 +611,7 @@ fn loom_publish_model_never_exposes_segment_without_init() {
 
 #[test]
 fn build_mux_samples_rejects_out_of_range_composition_offsets() {
-    let result = build_mux_samples(
+    let result = build_mux_samples_at(
         &[BufferedSample {
             pts: i32::MAX as i64 + 10,
             dts: 0,
@@ -579,8 +622,9 @@ fn build_mux_samples_rejects_out_of_range_composition_offsets() {
         }],
         TrackKind::Video,
         VIDEO_TIMESCALE,
-        dummy_avc_sample_entry(),
+        Some(&dummy_avc_sample_entry()),
         Some(i32::MAX as i64 + 20),
+        0,
     );
     assert!(result.is_err());
 }
@@ -643,13 +687,15 @@ proptest! {
             dts += duration as i64;
         }
         let next_segment_first_dts = buffered.last().map(|last| last.dts + tail as i64);
-        let samples = build_mux_samples(
+        let samples = build_mux_samples_at(
             &buffered,
             TrackKind::Video,
             VIDEO_TIMESCALE,
-            dummy_avc_sample_entry(),
+            Some(&dummy_avc_sample_entry()),
             next_segment_first_dts,
-        ).expect("samples should build");
+            0,
+        )
+        .expect("samples should build");
 
         prop_assert_eq!(samples.len(), len);
         for (index, sample) in samples.iter().enumerate() {

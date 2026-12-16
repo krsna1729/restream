@@ -1,5 +1,4 @@
 use std::num::NonZeroU32;
-use std::sync::Arc;
 
 use crate::egress::backends::compio_tcp::CompioTcpPoller;
 use crate::egress::backends::pipeline_shard::{PipelineShardBackend, SharedPipelineTargetSource};
@@ -68,7 +67,7 @@ pub(crate) fn spawn_rtmp_fabric_shard_group<F>(
     poller_max_events: usize,
     budget: WorkBudgetConfig,
     chunk_size: u32,
-    rtmps_client_config: Arc<rustls::ClientConfig>,
+    rtmps_client_config: crate::egress::tls::TrustRootHandle,
     startup_source: SharedRtmpPublishStartupSource,
     mut feed_for: F,
 ) -> Result<EgressShardGroup, RtmpFabricShardGroupError<TcpEgressPollError>>

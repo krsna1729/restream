@@ -85,10 +85,31 @@ a backend own a per-thread Compio runtime and `Rc` state without locks.
 
 All six fabric kinds use the same control ownership rule. Retain first checks
 the protocol registry, then builds a candidate on the blocking pool without a
-registry guard. RTMP and HLS PUT load TLS trust roots during that step. Before
-publication retain rechecks the registry generation and the winning runtime.
-A competing candidate never replaces the winner; its last owner shuts down
-and joins its shards off-worker.
+registry guard. RTMP and HLS PUT resolve TLS trust roots during that step
+through one bounded, process-shared cache (`egress/tls/client_config.rs`) also
+used by the Tokio HLS uploader. Cache entries are keyed by configured PEM
+path; a refresh reads the file off-worker, compares the SHA-256 fingerprint of
+the bounded bytes, and installs a new Rustls `ClientConfig` only when the
+content changed. Each refresh snapshots the installed generation before
+reading and commits only if that generation is unchanged; a late observation
+of older bytes retries or returns the newer roots instead of replacing them.
+A corrupt or missing update retains the last-known-good roots and logs one
+warning; an initial malformed path still fails validation. The Tokio HLS
+uploader cache also remembers the resolved generation, so a late resolution
+cannot replace clients built for a newer PEM.
+
+Shards hold a shared trust-root handle and read its current config through a
+lock-free `ArcSwap` load only when creating a new TLS connection
+(`HlsPutShardBackend::activate`, RTMP `secure_stream`). An open connection
+keeps its negotiated handshake; the reload boundary is the next new connection
+made after a refresh. Refreshes run on the blocking pool from fabric runtime
+construction, `Add`/`Update` dispatch, periodic `resize_rtmp_fabrics` /
+`resize_hls_put_fabrics` housekeeping, and each Tokio HLS upload request. No
+Tokio worker or shard thread performs PEM file I/O, and no per-packet visit
+path touches the trust-root cache. Before publication retain rechecks the
+registry generation and the winning runtime. A competing candidate never
+replaces the winner; its last owner shuts down and joins its shards
+off-worker.
 A whole-registry shutdown advances the generation so an earlier constructor
 cannot insert a runtime after the drain.
 
@@ -482,8 +503,25 @@ that cannot safely be taken by another thread.
   1.3 prefers hybrid `X25519MLKEM768` key exchange, while the TLS 1.2/1.3
   AES-GCM cipher suites and kTLS handoff stay the same. An unsupported suite
   or missing kTLS fails the output; there is no userspace fallback. TLS 1.3
-  session tickets are discarded, so session resumption is not used. A TLS
-  1.3 KeyUpdate fails the output.
+  session tickets are discarded, so session resumption is not used. Post-kTLS
+  TLS 1.3 KeyUpdate is supported: rustls' kernel connection derives the next
+  traffic secrets, the RX kernel key is replaced before the next record is
+  read, and an `update_requested` response is sent under the old TX key before
+  the new TX key is installed. Complete post-handshake frames before a
+  KeyUpdate in an old-key record are processed first, while the KeyUpdate
+  must be the final handshake frame and end its record (RFC 9846 sections 5.1
+  and 4.7.3); any complete or partial bytes after it, a KeyUpdate that does
+  not end its record, more than one received KeyUpdate per record, more than
+  32 received KeyUpdates per application-data interval (the rustls
+  `TemperCounters` cap), or a failed key install closes the output without
+  accepting records under stale keys. TX record accounting proactively sends a
+  local KeyUpdate at a conservative 2^20-record threshold, far below RFC
+  9846's 2^24.5 AES-GCM limit, and gates application writes until the new key
+  is installed. TLS 1.2 has no KeyUpdate, so its AES-GCM kTLS transmit
+  accounting uses the same conservative 2^20-record budget (below rustls'
+  2^24 limit) and closes the output before the budget can be exceeded.
+  Extra trust roots are bounded by the shared PEM limits (16 certificates,
+  64 KiB DER each, 256 KiB PEM).
 - Raw-to-FLV payload conversion is memoized per shard
   (`SharedRtmpPayloadCache`), so outputs on one shard share converted
   `Bytes`.

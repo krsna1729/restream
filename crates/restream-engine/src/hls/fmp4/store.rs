@@ -327,3 +327,36 @@ impl Fmp4HlsStore {
             .unwrap_or(0)
     }
 }
+
+impl super::Fmp4SegmentSink for Fmp4HlsStore {
+    fn config(&self) -> HlsConfig {
+        Fmp4HlsStore::config(self)
+    }
+
+    fn set_stream_metadata(&self, video: Option<VideoMeta>, audio_tracks: Vec<AudioMeta>) {
+        Fmp4HlsStore::set_stream_metadata(self, video, audio_tracks);
+    }
+
+    fn note_video_codec(&self, codec: String) {
+        Fmp4HlsStore::note_video_codec(self, codec);
+    }
+
+    fn note_audio_codec(&self, codec: String) {
+        Fmp4HlsStore::note_audio_codec(self, codec);
+    }
+
+    fn publish_video_segment(&self, index: u64, duration: f64, init: Bytes, data: Bytes) {
+        Fmp4HlsStore::publish_video_segment(self, index, duration, init, data);
+    }
+
+    fn publish_audio_segment(
+        &self,
+        track_index: u32,
+        index: u64,
+        duration: f64,
+        init: Bytes,
+        data: Bytes,
+    ) {
+        Fmp4HlsStore::publish_audio_segment(self, track_index, index, duration, init, data);
+    }
+}

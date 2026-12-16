@@ -9,6 +9,10 @@ pub mod ktls;
 mod telemetry;
 
 pub(crate) use client_config::rustls_client_config;
-pub(crate) use client_config::{resolve_client_config, supports_cipher_suite};
+pub(crate) use client_config::supports_cipher_suite;
+pub(crate) use client_config::{TrustRootHandle, default_trust_roots_handle};
+pub(crate) use client_config::{
+    resolve_client_config, resolve_trust_roots, resolve_trust_roots_async,
+};
 pub(crate) use telemetry::TlsEvent;
 pub use telemetry::{TlsCounters, TlsTelemetrySnapshot};

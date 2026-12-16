@@ -15,6 +15,7 @@ use rustls::{CipherSuite, ConnectionTrafficSecrets, ExtractedSecrets, ProtocolVe
 const SOL_TLS: libc::c_int = 0x11a;
 const TLS_TX: libc::c_int = 1;
 const TLS_RX: libc::c_int = 2;
+const TLS_SET_RECORD_TYPE: libc::c_int = 1;
 const TLS_GET_RECORD_TYPE: libc::c_int = 2;
 const TCP_ULP: libc::c_int = 31;
 const TLS_1_2: u16 = 0x0303;
@@ -24,12 +25,45 @@ const TLS_CIPHER_AES_GCM_256: u16 = 52;
 pub(crate) const RECORD_TYPE_ALERT: u8 = 21;
 pub(crate) const RECORD_TYPE_HANDSHAKE: u8 = 22;
 pub(crate) const RECORD_TYPE_DATA: u8 = 23;
-#[cfg(test)]
+/// Handshake message type for a TLS 1.3 `KeyUpdate` (RFC 8446 section 4.4.3).
+pub(crate) const HANDSHAKE_TYPE_KEY_UPDATE: u8 = 24;
+pub(crate) const KEY_UPDATE_REQUEST_NOT_REQUESTED: u8 = 0;
+pub(crate) const KEY_UPDATE_REQUEST_REQUESTED: u8 = 1;
+/// A TLS 1.3 `KeyUpdate` handshake message with `update_not_requested`.
+/// Kernel TLS takes the raw handshake message and wraps it in an encrypted
+/// record when `TLS_SET_RECORD_TYPE` names the handshake content type.
+pub(crate) const KEY_UPDATE_NOT_REQUESTED_MESSAGE: [u8; 5] = [24, 0, 0, 1, 0];
+
 #[repr(align(8))]
 struct ControlBuffer([u8; 24]);
 
 fn control_data_offset() -> usize {
     (size_of::<libc::cmsghdr>() + 7) & !7
+}
+
+/// Build the `SOL_TLS`/`TLS_SET_RECORD_TYPE` ancillary message that makes the
+/// next kernel TLS transmit record carry `record_type` instead of application
+/// data (TLS 1.3 post-handshake messages use handshake, 22).
+pub(crate) fn record_type_control(record_type: u8) -> [u8; 24] {
+    let mut control = ControlBuffer([0; 24]);
+    let data_offset = control_data_offset();
+    let header = libc::cmsghdr {
+        cmsg_len: data_offset as _,
+        cmsg_level: SOL_TLS,
+        cmsg_type: TLS_SET_RECORD_TYPE,
+    };
+    // `cmsg_len` includes the payload byte (and padding is ignored).
+    let header = libc::cmsghdr {
+        cmsg_len: (data_offset + 1) as _,
+        ..header
+    };
+    // SAFETY: ControlBuffer is aligned for cmsghdr and has room for the
+    // header and the one record-type byte at `data_offset` (16 on Linux).
+    unsafe {
+        std::ptr::write_unaligned(control.0.as_mut_ptr().cast::<libc::cmsghdr>(), header);
+        *control.0.as_mut_ptr().add(data_offset) = record_type;
+    }
+    control.0
 }
 
 pub(crate) fn record_type_from_control(control: &[u8], truncated: bool) -> io::Result<u8> {
@@ -106,6 +140,39 @@ pub(crate) fn install(
     set_socket_option(fd, libc::IPPROTO_TCP, TCP_ULP, ulp)?;
     install_direction(fd, version, suite, TLS_TX, secrets.tx.0, &secrets.tx.1)?;
     install_direction(fd, version, suite, TLS_RX, secrets.rx.0, &secrets.rx.1)
+}
+
+/// Install the next TLS 1.3 transmit traffic secret with sequence number
+/// `sequence`. The caller must already have transmitted the KeyUpdate message
+/// under the previous key and sequence; the kernel accepts key replacement on
+/// an established kTLS socket.
+pub(crate) fn update_tx_key(
+    fd: RawFd,
+    version: ProtocolVersion,
+    suite: CipherSuite,
+    sequence: u64,
+    secret: &ConnectionTrafficSecrets,
+) -> io::Result<()> {
+    if version != ProtocolVersion::TLSv1_3 {
+        return Err(unsupported("TLS key updates require TLS 1.3"));
+    }
+    install_direction(fd, version, suite, TLS_TX, sequence, secret)
+}
+
+/// Install the next TLS 1.3 receive traffic secret with sequence number
+/// `sequence`. Call after the peer's KeyUpdate message has been decrypted and
+/// before any subsequent record is read from the socket.
+pub(crate) fn update_rx_key(
+    fd: RawFd,
+    version: ProtocolVersion,
+    suite: CipherSuite,
+    sequence: u64,
+    secret: &ConnectionTrafficSecrets,
+) -> io::Result<()> {
+    if version != ProtocolVersion::TLSv1_3 {
+        return Err(unsupported("TLS key updates require TLS 1.3"));
+    }
+    install_direction(fd, version, suite, TLS_RX, sequence, secret)
 }
 
 fn install_direction(
@@ -294,9 +361,13 @@ fn probe_capability(version: ProtocolVersion, suite: CipherSuite, cipher: KtlsCi
                 salt: [0xa5; 4],
                 rec_seq: [0; 8],
             };
-            set_socket_option(fd, SOL_TLS, TLS_TX, &info)
-                .and(set_socket_option(fd, SOL_TLS, TLS_RX, &info))
-                .is_ok()
+            let installed = set_socket_option(fd, SOL_TLS, TLS_TX, &info)
+                .and(set_socket_option(fd, SOL_TLS, TLS_RX, &info));
+            if version == ProtocolVersion::TLSv1_3 {
+                installed.and(probe_key_update_aes128(fd, &info)).is_ok()
+            } else {
+                installed.is_ok()
+            }
         }
         KtlsCipher::Aes256Gcm => {
             let info = Tls12AesGcm256 {
@@ -309,11 +380,41 @@ fn probe_capability(version: ProtocolVersion, suite: CipherSuite, cipher: KtlsCi
                 salt: [0xa5; 4],
                 rec_seq: [0; 8],
             };
-            set_socket_option(fd, SOL_TLS, TLS_TX, &info)
-                .and(set_socket_option(fd, SOL_TLS, TLS_RX, &info))
-                .is_ok()
+            let installed = set_socket_option(fd, SOL_TLS, TLS_TX, &info)
+                .and(set_socket_option(fd, SOL_TLS, TLS_RX, &info));
+            if version == ProtocolVersion::TLSv1_3 {
+                installed.and(probe_key_update_aes256(fd, &info)).is_ok()
+            } else {
+                installed.is_ok()
+            }
         }
     }
+}
+
+/// Prove the kernel accepts replacing both key slots for this crypto-info
+/// shape. A kernel that only accepts the initial install cannot carry TLS 1.3
+/// KeyUpdate safely and must be rejected at capability probe time, before a
+/// connection commits to kTLS.
+fn probe_key_update_aes128(fd: RawFd, info: &Tls12AesGcm128) -> io::Result<()> {
+    let mut updated = *info;
+    // Dummy material: only the kernel shape/setsockopt path is proven here,
+    // never used on a live connection.
+    updated.iv = [0x3c; 8];
+    updated.key = [0xc3; 16];
+    updated.salt = [0x3c; 4];
+    updated.rec_seq = 1_u64.to_be_bytes();
+    set_socket_option(fd, SOL_TLS, TLS_TX, &updated)
+        .and(set_socket_option(fd, SOL_TLS, TLS_RX, &updated))
+}
+
+fn probe_key_update_aes256(fd: RawFd, info: &Tls12AesGcm256) -> io::Result<()> {
+    let mut updated = *info;
+    updated.iv = [0x3c; 8];
+    updated.key = [0xc3; 32];
+    updated.salt = [0x3c; 4];
+    updated.rec_seq = 1_u64.to_be_bytes();
+    set_socket_option(fd, SOL_TLS, TLS_TX, &updated)
+        .and(set_socket_option(fd, SOL_TLS, TLS_RX, &updated))
 }
 
 fn install_capability_mismatch(
@@ -517,5 +618,64 @@ mod tests {
         };
         let info = aes256_info(TLS_1_3, TLS_CIPHER_AES_GCM_256, 0, &secret).unwrap();
         assert_eq!(info.info.version, TLS_1_3);
+    }
+
+    #[test]
+    fn record_type_control_builds_a_sole_sol_tls_cmsg() {
+        let control = record_type_control(RECORD_TYPE_HANDSHAKE);
+        let data_offset = control_data_offset();
+        // SAFETY: the 24-byte aligned buffer holds a cmsghdr.
+        let header = unsafe { std::ptr::read_unaligned(control.as_ptr().cast::<libc::cmsghdr>()) };
+        assert_eq!(header.cmsg_len as usize, data_offset + 1);
+        assert_eq!(header.cmsg_level, SOL_TLS);
+        assert_eq!(header.cmsg_type, TLS_SET_RECORD_TYPE);
+        assert_eq!(control[data_offset], RECORD_TYPE_HANDSHAKE);
+    }
+
+    #[test]
+    fn key_update_install_requires_tls13() {
+        let secret = ConnectionTrafficSecrets::Aes128Gcm {
+            key: [0; 32].into(),
+            iv: [0; 12].into(),
+        };
+        for result in [
+            update_tx_key(
+                -1,
+                ProtocolVersion::TLSv1_2,
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                0,
+                &secret,
+            ),
+            update_rx_key(
+                -1,
+                ProtocolVersion::TLSv1_2,
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                0,
+                &secret,
+            ),
+        ] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        }
+    }
+
+    #[test]
+    fn key_update_crypto_info_encodes_sequence_and_key_lengths() {
+        let secret = ConnectionTrafficSecrets::Aes256Gcm {
+            key: [0x11; 32].into(),
+            iv: [0x22; 12].into(),
+        };
+        let info = aes256_info(
+            TLS_1_3,
+            TLS_CIPHER_AES_GCM_256,
+            0x0102_0304_0506_0708,
+            &secret,
+        )
+        .unwrap();
+        assert_eq!(info.info.version, TLS_1_3);
+        assert_eq!(info.info.cipher_type, TLS_CIPHER_AES_GCM_256);
+        assert_eq!(info.rec_seq, 0x0102_0304_0506_0708_u64.to_be_bytes());
+        assert_eq!(info.key, [0x11; 32]);
+        assert_eq!(info.salt, [0x22; 4]);
+        assert_eq!(info.iv, [0x22; 8]);
     }
 }

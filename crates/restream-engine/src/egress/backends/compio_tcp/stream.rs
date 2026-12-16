@@ -32,6 +32,9 @@ pub(crate) struct IoBuffers {
     /// Open run of copied bytes (chunk headers, control messages, TLS
     /// records), sealed into `outgoing` before the next shared slice.
     copied: BytesMut,
+    /// A kTLS control record staged after all ordinary staged bytes and sent
+    /// alone with a `TLS_SET_RECORD_TYPE` ancillary message (KeyUpdate).
+    control_record: Option<(Bytes, u8)>,
     pub(super) record_type: Option<(usize, u8)>,
     pending_write_bytes: usize,
     /// TX staging bound (`TRANSMIT_BUFFER_CAPACITY` unless the connection's
@@ -48,6 +51,7 @@ pub(crate) struct IoBuffers {
     rx_resume_waker: Option<std::task::Waker>,
     receive_armed: bool,
     ancillary_mode: bool,
+    receive_paused: bool,
     pub(super) ktls_active: bool,
     eof: bool,
     error: Option<(io::ErrorKind, String)>,
@@ -202,15 +206,45 @@ impl IoBuffers {
     }
 
     fn has_outgoing(&self) -> bool {
-        !self.outgoing.is_empty() || !self.copied.is_empty()
+        !self.outgoing.is_empty() || !self.copied.is_empty() || self.control_record.is_some()
     }
 
-    /// Swap the staged segments into `output`; `Ready(true)` when they stop
-    /// inside an open message (see `message_open`). Pending, with the waker
-    /// kept, until something is staged.
-    fn poll_take_transmit(&mut self, cx: &mut Context<'_>, output: &mut Vec<Bytes>) -> Poll<bool> {
+    /// Stage one TLS record whose content type is `record_type` (ktLS sends
+    /// it as its own `sendmsg` with `TLS_SET_RECORD_TYPE`). Caller-gated so
+    /// no ordinary bytes are ahead or behind it.
+    fn write_control_record(&mut self, bytes: &[u8], record_type: u8) -> io::Result<usize> {
+        self.check_transmit()?;
+        if self.control_record.is_some() || self.pending_write_bytes != 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if bytes.len() > self.transmit_capacity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "kTLS control record exceeds transmit capacity",
+            ));
+        }
+        let bytes = Bytes::copy_from_slice(bytes);
+        let len = bytes.len();
+        self.pending_write_bytes = len;
+        self.control_record = Some((bytes, record_type));
+        wake(&mut self.tx_waker);
+        Ok(len)
+    }
+
+    /// Swap the staged segments into `output`; `Ready(Data { message_open })`
+    /// when regular data stops inside an open message (see `message_open`),
+    /// or `Ready(Control)` for a staged kTLS control record. Pending, with the
+    /// waker kept, until something is staged.
+    fn poll_take_transmit(
+        &mut self,
+        cx: &mut Context<'_>,
+        output: &mut Vec<Bytes>,
+    ) -> Poll<TxBatch> {
+        if let Some((bytes, record_type)) = self.control_record.take() {
+            return Poll::Ready(TxBatch::Control { bytes, record_type });
+        }
         match self.take_staged(output) {
-            Some(message_open) => Poll::Ready(message_open),
+            Some(message_open) => Poll::Ready(TxBatch::Data { message_open }),
             None => {
                 self.tx_waker = Some(cx.waker().clone());
                 Poll::Pending
@@ -239,9 +273,31 @@ impl IoBuffers {
         self.pending_write_bytes = self.pending_write_bytes.saturating_sub(count);
     }
 
+    fn pause_receive(&mut self) {
+        self.receive_paused = true;
+    }
+
     /// Keep a socket error for the protocol's next read or write.
     fn fail(&mut self, error: &io::Error) {
         self.error = Some((error.kind(), error.to_string()));
+    }
+
+    /// A transmit worker failed with staged/in-flight bytes. Settle them so
+    /// callers see the real error instead of waiting forever for completion.
+    fn fail_transmit(&mut self, error: &io::Error) {
+        self.fail(error);
+        self.pending_write_bytes = 0;
+        self.control_record = None;
+        self.outgoing.clear();
+        self.copied.clear();
+        self.message_open = false;
+    }
+
+    fn stored_error(&self) -> io::Result<()> {
+        match &self.error {
+            Some((kind, message)) => Err(io::Error::new(*kind, message.clone())),
+            None => Ok(()),
+        }
     }
 
     fn pending_receive_bytes(&self) -> usize {
@@ -290,6 +346,9 @@ impl IoBuffers {
             "staged receive bytes at the kTLS hand-off"
         );
         self.ktls_active = true;
+        self.receive_paused = false;
+        wake(&mut self.rx_space_waker);
+        wake(&mut self.rx_resume_waker);
     }
 
     /// Move the front of the receive buffer into `buf` and wake a receive
@@ -302,14 +361,23 @@ impl IoBuffers {
 
     /// One read with its TLS record type: 23 (application data) before
     /// kTLS; after it, at most the rest of the current kTLS record.
+    #[cfg(test)]
     fn read_record(&mut self, buf: &mut [u8]) -> io::Result<(usize, u8)> {
+        self.read_record_with_boundary(buf)
+            .map(|(count, record_type, _)| (count, record_type))
+    }
+
+    /// `read_record` plus whether this read consumed the last byte of that
+    /// TLS record. The post-handoff parser needs the boundary to require a
+    /// KeyUpdate to end its record.
+    fn read_record_with_boundary(&mut self, buf: &mut [u8]) -> io::Result<(usize, u8, bool)> {
         if !self.ktls_active {
-            return self.read(buf).map(|count| (count, 23));
+            return self.read(buf).map(|count| (count, 23, true));
         }
         let received_len = self.received.len();
         let Some((remaining, record_type)) = self.record_type.as_mut() else {
             if received_len == 0 {
-                return self.closed_read().map(|()| (0, 23));
+                return self.closed_read().map(|()| (0, 23, false));
             }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -319,14 +387,15 @@ impl IoBuffers {
         let count = buf.len().min(received_len).min(*remaining);
         *remaining -= count;
         let record_type = *record_type;
+        let record_end = count > 0 && *remaining == 0;
         if *remaining == 0 {
             self.record_type = None;
         }
         self.drain_received(&mut buf[..count]).map(|count| {
             if count > 0 {
-                (count, record_type)
+                (count, record_type, record_end)
             } else {
-                (0, 23)
+                (0, 23, false)
             }
         })
     }
@@ -358,7 +427,7 @@ impl IoBuffers {
     fn poll_receive_room(&mut self, cx: &mut Context<'_>) -> Poll<usize> {
         let room = TRANSPORT_BUFFER_CAPACITY.saturating_sub(self.received.len());
         let waiting_for_ktls_record = self.ktls_active && self.record_type.is_some();
-        if room > 0 && !waiting_for_ktls_record {
+        if room > 0 && !waiting_for_ktls_record && !self.receive_paused {
             Poll::Ready(room.min(IO_CHUNK))
         } else {
             self.rx_space_waker = Some(cx.waker().clone());
@@ -367,9 +436,13 @@ impl IoBuffers {
     }
 
     /// Consume the arm a protocol visit gave (`resume_receive`); Pending,
-    /// with the waker kept, until there is one.
+    /// with the waker kept, until there is one or while receive is paused
+    /// awaiting the kTLS handoff.
     fn poll_receive_arm(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.receive_armed {
+        if self.receive_paused {
+            self.rx_resume_waker = Some(cx.waker().clone());
+            Poll::Pending
+        } else if self.receive_armed {
             self.receive_armed = false;
             Poll::Ready(())
         } else {
@@ -533,7 +606,13 @@ impl CompioTcpStream {
     pub(crate) fn take_staged_for_test(&self) -> Vec<u8> {
         let buffers = self.io_buffers().expect("a Compio stream");
         let mut segments = Vec::new();
-        let _ = buffers.borrow_mut().take_staged(&mut segments);
+        {
+            let mut buffers = buffers.borrow_mut();
+            let _ = buffers.take_staged(&mut segments);
+            if let Some((control, _)) = buffers.control_record.take() {
+                segments.push(control);
+            }
+        }
         segments
             .iter()
             .flat_map(|segment| segment.iter().copied())
@@ -544,7 +623,9 @@ impl CompioTcpStream {
     #[cfg(test)]
     pub(crate) fn drain_for_test(&self) {
         let buffers = self.io_buffers().expect("a Compio stream");
-        buffers.borrow_mut().complete_transmit(usize::MAX);
+        let mut buffers = buffers.borrow_mut();
+        buffers.control_record = None;
+        buffers.complete_transmit(usize::MAX);
     }
 
     /// Test transport: the receive worker saw EOF.
@@ -598,11 +679,91 @@ impl CompioTcpStream {
         }
     }
 
-    pub(crate) fn read_record(&mut self, buf: &mut [u8]) -> io::Result<(usize, u8)> {
+    /// Hold the receive worker before kTLS takes over, so post-handshake
+    /// records stay in the kernel socket until recvmsg can supply their
+    /// record type. The handoff (`enter_ktls`) resumes it.
+    pub(crate) fn pause_receive(&self) {
+        if let Some(buffers) = self.io_buffers() {
+            buffers.borrow_mut().pause_receive();
+        }
+    }
+
+    /// Stage a kTLS control record (raw handshake message bytes plus the TLS
+    /// content type) for a dedicated `sendmsg` with `TLS_SET_RECORD_TYPE`.
+    /// A transmit/receive failure recorded by a completion worker, surfaced
+    /// without consuming it (the read path still reports it once).
+    pub(crate) fn stored_error(&self) -> io::Result<()> {
+        match self.io_buffers() {
+            Some(buffers) => buffers.borrow().stored_error(),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn write_control_record(
+        &mut self,
+        bytes: &[u8],
+        record_type: u8,
+    ) -> io::Result<usize> {
         match self {
-            Self::Compio { buffers, .. } => buffers.borrow_mut().read_record(buf),
+            Self::Compio { buffers, .. } => buffers
+                .borrow_mut()
+                .write_control_record(bytes, record_type),
             #[cfg(test)]
-            Self::Std(stream) => crate::egress::tls::ktls::recv_record(stream.as_raw_fd(), buf),
+            Self::Std(stream) => {
+                let control = crate::egress::tls::ktls::record_type_control(record_type);
+                let mut iov = libc::iovec {
+                    iov_base: bytes.as_ptr() as *mut libc::c_void,
+                    iov_len: bytes.len(),
+                };
+                // SAFETY: `msghdr` is plain old data; iov/control point at
+                // live locals for the syscall.
+                let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+                message.msg_iov = &mut iov;
+                message.msg_iovlen = 1;
+                message.msg_control = control.as_ptr() as *mut libc::c_void;
+                message.msg_controllen = control.len();
+                use std::os::fd::AsRawFd;
+                // SAFETY: `message` and its iovec/control storage are valid
+                // local pointers for the duration of this non-blocking
+                // sendmsg on the live socket.
+                let count =
+                    unsafe { libc::sendmsg(stream.as_raw_fd(), &message, libc::MSG_NOSIGNAL) };
+                if count < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if count as usize != bytes.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short kTLS control record write",
+                    ));
+                }
+                Ok(count as usize)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_record(&mut self, buf: &mut [u8]) -> io::Result<(usize, u8)> {
+        self.read_record_with_boundary(buf)
+            .map(|(count, record_type, _)| (count, record_type))
+    }
+
+    pub(crate) fn read_record_with_boundary(
+        &mut self,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, u8, bool)> {
+        match self {
+            Self::Compio { buffers, .. } => buffers.borrow_mut().read_record_with_boundary(buf),
+            #[cfg(test)]
+            Self::Std(stream) => {
+                let requested = buf.len();
+                let (count, record_type) =
+                    crate::egress::tls::ktls::recv_record(stream.as_raw_fd(), buf)?;
+                // Test transport: a recvmsg shorter than the caller's buffer
+                // necessarily ended the TLS record; kTLS integration reads use
+                // a buffer larger than the 5-byte KeyUpdate record.
+                Ok((count, record_type, count > 0 && count < requested))
+            }
         }
     }
 
@@ -771,9 +932,16 @@ impl Future for ReceiveArm {
     }
 }
 
-/// Swap the staged segments into `output`; true when they stop inside an
-/// open message (see `IoBuffers::message_open`).
-async fn take_transmit(buffers: &SharedIoBuffers, output: &mut Vec<Bytes>) -> bool {
+/// One unit taken by the transmit worker: ordinary staged segments, or a
+/// dedicated kTLS control record that must be sent in its own `sendmsg`.
+enum TxBatch {
+    Data { message_open: bool },
+    Control { bytes: Bytes, record_type: u8 },
+}
+
+/// Swap the next staged unit into `output` (for ordinary data) or return a
+/// dedicated control record.
+async fn take_transmit(buffers: &SharedIoBuffers, output: &mut Vec<Bytes>) -> TxBatch {
     output.clear();
     std::future::poll_fn(|cx| buffers.borrow_mut().poll_take_transmit(cx, output)).await
 }
@@ -872,7 +1040,7 @@ async fn receive_before_ktls(
     if let Err(error) = result {
         return Some(Err(error));
     }
-    if buffers.borrow().ktls_active {
+    if buffers.borrow().ktls_active || buffers.borrow().receive_paused {
         return None;
     }
     data.clear();
@@ -1028,59 +1196,106 @@ pub(super) async fn transmit_worker(
 ) {
     use compio::buf::IntoInner;
     use compio::driver::op::{SendFlags, SendVectored};
+    use compio::io::ancillary::AsyncWriteAncillary;
     let mut data: Vec<Bytes> = Vec::new();
     loop {
-        let flags = if take_transmit(&buffers, &mut data).await {
-            SendFlags::NOSIGNAL | SendFlags::MORE
-        } else {
-            // What `AsyncWrite::write_vectored` on a Compio stream sends.
-            SendFlags::NOSIGNAL
-        };
-        // A partial write keeps its unsent segments in `data` and writes them
-        // next, ahead of anything queued later, without moving any bytes.
-        while !data.is_empty() {
-            let send = SendVectored::new(
-                PollTarget(Rc::clone(&stream)),
-                std::mem::take(&mut data),
-                flags,
-            );
-            let compio::BufResult(result, returned) =
-                compio::runtime::submit(send).await.into_inner();
-            data = returned;
-            let result = result.and_then(|count| {
-                if count == 0 {
-                    Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "RTMP socket write returned zero",
-                    ))
-                } else {
-                    Ok(count)
-                }
-            });
-            match result {
-                Ok(count) => {
-                    buffers.borrow_mut().complete_transmit(count);
-                    consume_segments(&mut data, count);
-                    if events
-                        .send_async(TcpReadyLeaf {
-                            writable: true,
-                            ..event
-                        })
-                        .await
-                        .is_err()
-                    {
+        match take_transmit(&buffers, &mut data).await {
+            TxBatch::Control { bytes, record_type } => {
+                let control = crate::egress::tls::ktls::record_type_control(record_type).to_vec();
+                let expected = bytes.len();
+                let mut target = stream.as_ref();
+                let compio::BufResult(result, _) =
+                    target.write_with_ancillary(bytes, control).await;
+                let result = result.and_then(|count| {
+                    if count == expected {
+                        Ok(count)
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "short kTLS control record send",
+                        ))
+                    }
+                });
+                match result {
+                    Ok(count) => {
+                        buffers.borrow_mut().complete_transmit(count);
+                        if events
+                            .send_async(TcpReadyLeaf {
+                                writable: true,
+                                ..event
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        buffers.borrow_mut().fail_transmit(&error);
+                        let _ = events
+                            .send_async(TcpReadyLeaf {
+                                writable: true,
+                                ..event
+                            })
+                            .await;
                         return;
                     }
                 }
-                Err(error) => {
-                    buffers.borrow_mut().fail(&error);
-                    let _ = events
-                        .send_async(TcpReadyLeaf {
-                            writable: true,
-                            ..event
-                        })
-                        .await;
-                    return;
+            }
+            TxBatch::Data { message_open } => {
+                let flags = if message_open {
+                    SendFlags::NOSIGNAL | SendFlags::MORE
+                } else {
+                    // What `AsyncWrite::write_vectored` on a Compio stream sends.
+                    SendFlags::NOSIGNAL
+                };
+                // A partial write keeps its unsent segments in `data` and writes them
+                // next, ahead of anything queued later, without moving any bytes.
+                while !data.is_empty() {
+                    let send = SendVectored::new(
+                        PollTarget(Rc::clone(&stream)),
+                        std::mem::take(&mut data),
+                        flags,
+                    );
+                    let compio::BufResult(result, returned) =
+                        compio::runtime::submit(send).await.into_inner();
+                    data = returned;
+                    let result = result.and_then(|count| {
+                        if count == 0 {
+                            Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "RTMP socket write returned zero",
+                            ))
+                        } else {
+                            Ok(count)
+                        }
+                    });
+                    match result {
+                        Ok(count) => {
+                            buffers.borrow_mut().complete_transmit(count);
+                            consume_segments(&mut data, count);
+                            if events
+                                .send_async(TcpReadyLeaf {
+                                    writable: true,
+                                    ..event
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            buffers.borrow_mut().fail_transmit(&error);
+                            let _ = events
+                                .send_async(TcpReadyLeaf {
+                                    writable: true,
+                                    ..event
+                                })
+                                .await;
+                            return;
+                        }
+                    }
                 }
             }
         }

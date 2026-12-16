@@ -29,10 +29,11 @@ use bytes::Bytes;
 use continuity::ContinuousTimestampState;
 
 use crate::ingest_registry::{IngestRegistration, IngestRegistry};
-use crate::input_gate::{InputPacketBoundary, InputTimestampMapper};
+use crate::input_gate::{InputForwardState, InputPacketBoundary, InputTimestampMapper};
 use crate::stage_metrics::StageMetrics;
 use restream_core::{MediaPacket, MediaType};
 use restream_mpegts::{DemuxProbe, TsDemuxer};
+use restream_sync::standby_gop::StandbyGopCache;
 use restream_sync::{MEDIA_PRODUCER_BATCH_PACKETS, RingBuffer};
 
 /// Largest chunk a caller should hand to [`SegmentPublisher::publish`] at once.
@@ -295,6 +296,9 @@ pub struct SegmentPublisher {
     /// are forwarded without it.
     window_ms: i64,
     packets: Vec<MediaPacket>,
+    /// The newest complete GOP received while the gate is not active,
+    /// replayed once on promotion (see `forward_batch`).
+    standby_gop: StandbyGopCache,
     /// A rendition probed since the merged probe was last recorded.
     probe_pending: bool,
     /// Packets were forwarded without every expected rendition: record the
@@ -316,6 +320,7 @@ impl SegmentPublisher {
             expected: 1,
             window_ms: 0,
             packets: Vec::with_capacity(MEDIA_PRODUCER_BATCH_PACKETS),
+            standby_gop: StandbyGopCache::default(),
             probe_pending: false,
             probe_forced: false,
             unborn_absent: false,
@@ -425,6 +430,7 @@ impl SegmentPublisher {
         max_bytes: usize,
     ) -> Result<(), MediaRejection> {
         self.demux().apply_init(bytes, max_bytes)?;
+        self.standby_gop.clear();
         // A new init may change resolution, profile or the audio track: its
         // probe replaces the recorded metadata, so the one-shot gate opens.
         if let Some(rendition) = self.renditions.get_mut(self.current) {
@@ -461,6 +467,7 @@ impl SegmentPublisher {
     pub fn discard_failed_object(&mut self) {
         self.demux().discard_object();
         self.packets.clear();
+        self.standby_gop.clear();
         // The next segment continues the clock this one meant to: a timeline
         // break that was already marked stays pending (`Clock` never
         // downgrades it), and otherwise a nearby rendition lends its offset.
@@ -484,6 +491,9 @@ impl SegmentPublisher {
     /// fragments are anchored by their own `tfdt` keeps its init and needs no
     /// other reset.
     pub fn reanchor(&mut self, target: &mut PublishTarget, kind: DiscontinuityKind) {
+        // The flush must not activate and replay media cached across the
+        // discontinuity; clear it before forwarding anything.
+        self.standby_gop.clear();
         self.flush_current(target);
         self.demux().discontinuity();
         match kind {
@@ -729,27 +739,50 @@ impl SegmentPublisher {
             preview_ring.push_batch_recording_config(self.packets.iter().cloned());
         }
 
-        let first_keyframe = self
-            .packets
-            .iter()
-            .position(|packet| packet.media_type == MediaType::Video && packet.is_keyframe);
-        let boundary = if first_keyframe.is_some() {
-            InputPacketBoundary::VideoKeyframe
+        let replayed = registration.gate.state() != InputForwardState::Active;
+        let lease = if replayed {
+            for packet in self.packets.drain(..) {
+                self.standby_gop.push(packet);
+            }
+            let replay_boundary = if self.standby_gop.is_replay_ready() {
+                InputPacketBoundary::ReplayReady
+            } else {
+                InputPacketBoundary::Other
+            };
+            let Some(lease) = registration.gate.try_enter(replay_boundary) else {
+                return;
+            };
+            self.packets = self.standby_gop.take_replay();
+            lease
         } else {
-            InputPacketBoundary::Other
+            let first_keyframe = self
+                .packets
+                .iter()
+                .position(|packet| packet.media_type == MediaType::Video && packet.is_keyframe);
+            let boundary = if first_keyframe.is_some() {
+                InputPacketBoundary::VideoKeyframe
+            } else {
+                InputPacketBoundary::Other
+            };
+            let Some(lease) = registration.gate.try_enter(boundary) else {
+                self.packets.clear();
+                return;
+            };
+            lease
         };
-        let Some(lease) = registration.gate.try_enter(boundary) else {
-            self.packets.clear();
-            return;
-        };
-        if lease.activated() {
+        if replayed || lease.activated() {
             // Another selected producer may have resized the shared ring
             // while this source was standby: publish into the ring that
             // superseded the one this target opened with, not the sealed one.
             RingBuffer::follow_to_current(&mut target.ring);
-            if let Some(first_keyframe) = first_keyframe {
-                self.packets.drain(..first_keyframe);
-            }
+        }
+        if lease.activated()
+            && let Some(first_keyframe) = self
+                .packets
+                .iter()
+                .position(|packet| packet.media_type == MediaType::Video && packet.is_keyframe)
+        {
+            self.packets.drain(..first_keyframe);
         }
         // Only the activation batch's first packet re-anchors the offset;
         // the rest keep their spacing from it.

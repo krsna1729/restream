@@ -138,6 +138,183 @@ async fn hls_ts_packages_and_cancels_while_control_thread_is_blocked() {
     );
 }
 
+#[tokio::test]
+async fn hls_segmenter_packages_hevc_into_the_egress_fmp4_store() {
+    let pipeline_id = "hls-hevc-egress-fmp4";
+    let engine = Arc::new(MediaEngine::new());
+    let ring = Arc::new(RingBuffer::new(8192));
+    let cancel = CancellationToken::new();
+    let store = Arc::new(HlsStore::with_config(HlsConfig {
+        min_segment_secs: 0.0,
+        max_segments: 64,
+        ..HlsConfig::default()
+    }));
+    let (video, audio, packets) =
+        crate::test_fixtures::primary_av_packets_for_codec("h265").expect("h265 fixture");
+    let has_audio = !audio.is_empty();
+    let expected_packets = packets.len() as u64;
+    let expected_bytes = packets
+        .iter()
+        .map(|packet| packet.payload.len() as u64)
+        .sum::<u64>();
+    ring.set_audio_tracks(audio);
+    let task = tokio::spawn(engine.start_hls_segmenter(
+        pipeline_id.to_string(),
+        store.clone(),
+        ring.clone(),
+        None,
+        cancel.clone(),
+        HlsSegmenterStart {
+            video_meta_override: Some(video),
+            planned_stage_key: None,
+        },
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !ring
+        .reader_snapshots()
+        .iter()
+        .any(|snapshot| snapshot.name == format!("hls:{pipeline_id}"))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "segmenter reader did not attach"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ring.push_batch(packets);
+    let stage_key = StageKey::new(pipeline_id, StageKind::hls());
+    loop {
+        let metrics_ready =
+            engine
+                .stage_runtime_snapshot(&stage_key)
+                .await
+                .is_some_and(|runtime| {
+                    runtime.packets_in == expected_packets
+                        && runtime.bytes_in == expected_bytes
+                        && runtime.packets_out > 0
+                        && runtime.bytes_out > 0
+                });
+        if let Some(snapshot) = store.snapshot()
+            && snapshot.format == crate::hls::HlsSegmentFormat::Fmp4
+            && snapshot.init_segment.is_some()
+            && !snapshot.segments.is_empty()
+            && metrics_ready
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "segmenter did not publish fMP4 init, media, and metrics"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let metrics = engine
+        .stages
+        .with_runtimes(|runtimes| {
+            runtimes
+                .get(&stage_key)
+                .map(|runtime| runtime.metrics.snapshot())
+        })
+        .await
+        .expect("segmenter metrics remain registered");
+    assert_eq!(metrics.packets_in, expected_packets);
+    assert_eq!(metrics.bytes_in, expected_bytes);
+    assert!(metrics.packets_out > 0);
+    assert!(metrics.bytes_out > 0);
+    assert!(metrics.processing_us > 0, "fMP4 mux work is timed");
+    cancel.cancel();
+    task.await.expect("segmenter task should stop cleanly");
+
+    let snapshot = store.snapshot().expect("fMP4 snapshot");
+    assert_eq!(snapshot.format, crate::hls::HlsSegmentFormat::Fmp4);
+    let init = snapshot.init_segment.as_ref().expect("fMP4 init");
+    assert!(
+        init.windows(4).any(|kind| kind == b"hvc1"),
+        "HEVC init must carry an hvc1 sample entry"
+    );
+    if has_audio {
+        assert!(
+            init.windows(4).any(|kind| kind == b"mp4a"),
+            "muxed HEVC init must carry the AAC sample entry"
+        );
+    }
+    let media = &snapshot.segments.last().expect("media segment").data;
+    assert!(media.windows(4).any(|kind| kind == b"moof"));
+    assert!(media.windows(4).any(|kind| kind == b"mdat"));
+    if has_audio {
+        assert!(
+            media.windows(4).filter(|kind| *kind == b"traf").count() >= 2,
+            "muxed HEVC media segment must carry video and audio traf"
+        );
+    }
+    assert!(snapshot.playlist.contains("#EXT-X-VERSION:7\n"));
+    assert!(snapshot.playlist.contains("#EXT-X-MAP:URI=\"init.mp4\"\n"));
+    assert!(snapshot.playlist.contains(".m4s"));
+}
+
+#[tokio::test]
+async fn hls_audio_only_without_video_metadata_does_not_park() {
+    let pipeline_id = "hls-audio-only-no-video";
+    let engine = Arc::new(MediaEngine::new());
+    let ring = Arc::new(RingBuffer::new(64));
+    let cancel = CancellationToken::new();
+    let store = Arc::new(HlsStore::new());
+    let key = StageKey::new(pipeline_id, StageKind::hls());
+    let task = tokio::spawn(engine.start_hls_segmenter(
+        pipeline_id.to_string(),
+        store,
+        ring.clone(),
+        None,
+        cancel.clone(),
+        HlsSegmenterStart {
+            video_meta_override: None,
+            planned_stage_key: None,
+        },
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !ring
+        .reader_snapshots()
+        .iter()
+        .any(|snapshot| snapshot.name == format!("hls:{pipeline_id}"))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "segmenter reader did not attach"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ring.push_batch(vec![MediaPacket {
+        media_type: MediaType::Audio,
+        track_index: 0,
+        pts: 0,
+        dts: 0,
+        is_keyframe: false,
+        format: PayloadFormat::Flv,
+        payload: bytes::Bytes::from_static(&[0xAF, 0x01, 0xAA, 0xBB]),
+    }]);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if engine
+            .stage_runtime_snapshot(&key)
+            .await
+            .is_some_and(|runtime| runtime.packets_in >= 1)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "audio-only ingest parked waiting for video metadata"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("audio-only segmenter cancels")
+        .expect("segmenter task joins");
+    assert!(engine.stage_runtime_snapshot(&key).await.is_none());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn hls_fmp4_packages_and_cancels_while_control_thread_is_blocked() {
     let pipeline_id = "hls-fmp4-media-control";

@@ -3,6 +3,14 @@ use super::*;
 static TEST_COUNTERS: TlsCounters = TlsCounters::new();
 use std::net::{TcpListener, TcpStream};
 
+fn test_key_backend() -> (
+    KtlsKeyBackend,
+    std::rc::Rc<std::cell::RefCell<TestKeyState>>,
+) {
+    let state = std::rc::Rc::new(std::cell::RefCell::new(TestKeyState::default()));
+    (KtlsKeyBackend::Test(state.clone()), state)
+}
+
 fn connected_pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -369,9 +377,22 @@ fn tls_connection_flushes_pending_write_after_handshake_completes() {
     let ConnectionState::Tls(Some(stream)) = &mut connection.state else {
         panic!("TLS connection left the userspace state unexpectedly");
     };
-    stream.conn.writer().write_all(b"hello").unwrap();
+    // Encrypt "hello" through rustls' WriteTraffic without flushing it, as
+    // the buffered writer used to expose through `wants_write`.
+    let (encrypted, count) = {
+        let mut incoming = [];
+        let status = stream.conn.process_tls_records(&mut incoming);
+        let mut traffic = match status.state {
+            Ok(TlsState::WriteTraffic(traffic)) => traffic,
+            other => panic!("TLS connection did not reach WriteTraffic: {other:?}"),
+        };
+        let mut encrypted = vec![0_u8; 64];
+        let count = traffic.encrypt(b"hello", &mut encrypted).unwrap();
+        (encrypted, count)
+    };
+    stream.outgoing.extend_from_slice(&encrypted[..count]);
     assert!(!stream.conn.is_handshaking());
-    assert!(stream.conn.wants_write());
+    assert!(!stream.outgoing.is_empty());
 
     let error = connection.advance_tls_handshake().unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
@@ -384,14 +405,8 @@ fn tls_connection_flushes_pending_write_after_handshake_completes() {
 #[test]
 fn ktls_read_yields_after_a_bounded_number_of_ticket_records() {
     let (stream, _server) = connected_pair();
-    let mut connection = KtlsConnection {
-        stream: CompioTcpStream::from_std(stream),
-        version: ProtocolVersion::TLSv1_3,
-        early_plaintext: Vec::new(),
-        handshake_buffer: Vec::new(),
-        pending_alert_level: None,
-        peer_closed: false,
-    };
+    let (keys, _state) = test_key_backend();
+    let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(stream), keys);
     // A minimal NewSessionTicket with a one-byte ticket. The reader ignores
     // the ticket contents after the kTLS handoff, but still validates framing.
     const TICKET: [u8; 18] = [4, 0, 0, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xaa, 0, 0];
@@ -484,14 +499,9 @@ proptest::proptest! {
         }
 
         let (stream, _server) = connected_pair();
-        let mut connection = KtlsConnection {
-            stream: CompioTcpStream::from_std(stream),
-            version: ProtocolVersion::TLSv1_3,
-            early_plaintext: Vec::new(),
-            handshake_buffer: Vec::new(),
-            pending_alert_level: None,
-            peer_closed: false,
-        };
+        let (keys, _state) = test_key_backend();
+        let mut connection =
+            KtlsConnection::for_test(CompioTcpStream::from_std(stream), keys);
         let mut received = Vec::new();
         let mut buffer = [0; 64];
         loop {
@@ -835,4 +845,689 @@ fn eof_inside_a_record_before_the_handoff_fails_the_connection() {
 
     let error = client.write(b"GET").unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{error}");
+}
+
+fn read_data_with_records(
+    connection: &mut KtlsConnection,
+    records: &mut std::collections::VecDeque<(Vec<u8>, u8)>,
+) -> io::Result<Vec<u8>> {
+    let mut buffer = [0_u8; 64];
+    let count = connection.read_with(&mut buffer, |out| {
+        let (record, record_type) = records
+            .pop_front()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+        out[..record.len()].copy_from_slice(&record);
+        Ok((record.len(), record_type))
+    })?;
+    Ok(buffer[..count].to_vec())
+}
+
+#[test]
+fn ktls_key_update_without_request_only_advances_rx_before_next_record() {
+    let (client, _server) = connected_pair();
+    let (keys, state) = test_key_backend();
+    let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(client), keys);
+    let mut records = std::collections::VecDeque::from([
+        (
+            ktls::KEY_UPDATE_NOT_REQUESTED_MESSAGE.to_vec(),
+            ktls::RECORD_TYPE_HANDSHAKE,
+        ),
+        (b"ok".to_vec(), ktls::RECORD_TYPE_DATA),
+    ]);
+
+    // The second recv (the application record) is reached only after the RX
+    // key update, so the peer's next record can never be read under the old
+    // key slot.
+    let mut reads = 0;
+    let mut buffer = [0_u8; 8];
+    let mut saw_rx_update_before_data = false;
+    let count = connection
+        .read_with(&mut buffer, |out| {
+            reads += 1;
+            if reads == 2 {
+                saw_rx_update_before_data = state.borrow().rx_updates == 1;
+            }
+            let (record, record_type) = records
+                .pop_front()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+            out[..record.len()].copy_from_slice(&record);
+            Ok((record.len(), record_type))
+        })
+        .unwrap();
+    assert_eq!(&buffer[..count], b"ok");
+    assert!(saw_rx_update_before_data);
+    assert_eq!(state.borrow().rx_updates, 1);
+    assert_eq!(state.borrow().tx_prepared, 0);
+    assert_eq!(state.borrow().tx_updates, 0);
+    assert!(connection.control_capture.as_ref().unwrap().is_empty());
+}
+
+#[test]
+fn ktls_multiple_key_updates_advance_rx_once_per_message() {
+    let (client, _server) = connected_pair();
+    let (keys, state) = test_key_backend();
+    let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(client), keys);
+    let mut records = std::collections::VecDeque::from([
+        (
+            ktls::KEY_UPDATE_NOT_REQUESTED_MESSAGE.to_vec(),
+            ktls::RECORD_TYPE_HANDSHAKE,
+        ),
+        (
+            ktls::KEY_UPDATE_NOT_REQUESTED_MESSAGE.to_vec(),
+            ktls::RECORD_TYPE_HANDSHAKE,
+        ),
+        (b"x".to_vec(), ktls::RECORD_TYPE_DATA),
+    ]);
+    let mut buffer = [0_u8; 64];
+    let count = connection
+        .read_with(&mut buffer, |out| {
+            let (record, record_type) = records
+                .pop_front()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+            out[..record.len()].copy_from_slice(&record);
+            Ok((record.len(), record_type))
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(&buffer[..count], b"x");
+    assert_eq!(state.borrow().rx_updates, 2);
+}
+
+#[test]
+fn ktls_key_update_request_sends_notify_before_installing_tx_key_and_gates_writes() {
+    let (client, server) = connected_pair();
+    let _ = server;
+    let (keys, state) = test_key_backend();
+    let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(client), keys);
+    connection.hold_tx_update = true;
+    let requested = [24, 0, 0, 1, ktls::KEY_UPDATE_REQUEST_REQUESTED];
+    let mut records =
+        std::collections::VecDeque::from([(requested.to_vec(), ktls::RECORD_TYPE_HANDSHAKE)]);
+
+    let mut buffer = [0_u8; 8];
+    let pending = connection
+        .read_with(&mut buffer, |out| {
+            let (record, record_type) = records
+                .pop_front()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+            out[..record.len()].copy_from_slice(&record);
+            Ok((record.len(), record_type))
+        })
+        .unwrap_err();
+    assert_eq!(pending.kind(), io::ErrorKind::WouldBlock);
+
+    // The response is a handshake record carrying request_update=0, staged
+    // before the TX key install (which is held to model transmit completion
+    // backpressure).
+    let captured = connection.control_capture.as_ref().unwrap();
+    assert_eq!(
+        captured.as_slice(),
+        &[(
+            ktls::KEY_UPDATE_NOT_REQUESTED_MESSAGE.to_vec(),
+            ktls::RECORD_TYPE_HANDSHAKE
+        )]
+    );
+    assert_eq!(captured[0].0[4], 0);
+    assert_eq!(state.borrow().rx_updates, 1);
+    assert_eq!(state.borrow().tx_prepared, 1);
+    assert_eq!(state.borrow().tx_updates, 0);
+    assert_eq!(state.borrow().events.as_slice(), ["rx", "prepare_tx"]);
+
+    // Application writes are held off until the new TX key is installed.
+    let blocked = connection.write(b"app").unwrap_err();
+    assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+
+    connection.hold_tx_update = false;
+    connection.progress_tx_update().unwrap();
+    assert_eq!(state.borrow().tx_updates, 1);
+    assert_eq!(
+        state.borrow().events.as_slice(),
+        ["rx", "prepare_tx", "install_tx"]
+    );
+    assert!(connection.prepare_write().is_ok());
+}
+
+#[test]
+fn ktls_malformed_key_updates_fail_closed() {
+    let cases: &[&[u8]] = &[
+        &[24, 0, 0, 0],
+        &[24, 0, 0, 2, 0, 0],
+        &[24, 0, 0, 1, 2],
+        &[24, 0, 0, 3, 0, 0, 0],
+        &[24, 0x10, 0x00, 0x01, 0],
+    ];
+    for frame in cases {
+        let (client, _server) = connected_pair();
+        let (keys, state) = test_key_backend();
+        let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(client), keys);
+        let mut records =
+            std::collections::VecDeque::from([(frame.to_vec(), ktls::RECORD_TYPE_HANDSHAKE)]);
+        let error = read_data_with_records(&mut connection, &mut records).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::InvalidData,
+            "frame {frame:?}: {error}"
+        );
+        assert_eq!(state.borrow().rx_updates, 0);
+        // Once poisoned, a subsequent call cannot read or accept a record
+        // under the old key.
+        let mut later =
+            std::collections::VecDeque::from([(b"stale".to_vec(), ktls::RECORD_TYPE_DATA)]);
+        let again = read_data_with_records(&mut connection, &mut later).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::InvalidData);
+        assert!(!later.is_empty(), "poisoned reader consumed a record");
+    }
+}
+
+#[test]
+fn ktls_complete_frames_before_key_update_in_same_record_are_accepted() {
+    let (client, _server) = connected_pair();
+    let (keys, state) = test_key_backend();
+    let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(client), keys);
+    // A complete NewSessionTicket handshake message before a KeyUpdate in the
+    // same record is legal; the KeyUpdate is the final frame and ends it.
+    let mut frame = vec![4, 0, 0, 1, 0];
+    frame.extend_from_slice(&ktls::KEY_UPDATE_NOT_REQUESTED_MESSAGE);
+    let mut records = std::collections::VecDeque::from([
+        (frame, ktls::RECORD_TYPE_HANDSHAKE),
+        (b"ok".to_vec(), ktls::RECORD_TYPE_DATA),
+    ]);
+    let data = read_data_with_records(&mut connection, &mut records).unwrap();
+    assert_eq!(data, b"ok");
+    assert_eq!(state.borrow().rx_updates, 1);
+}
+
+#[test]
+fn ktls_malformed_or_partial_follow_up_frame_after_key_update_fails_closed() {
+    let cases: &[&[u8]] = &[
+        // KeyUpdate followed by a complete NewSessionTicket frame in the same
+        // record is illegal: KeyUpdate must be the final frame.
+        &[24, 0, 0, 1, 0, 4, 0, 0, 1, 0],
+        // KeyUpdate followed by an incomplete handshake frame in the same
+        // old-key buffer.
+        &[24, 0, 0, 1, 0, 4, 0, 0],
+        // KeyUpdate followed by an unsupported/malformed complete frame.
+        &[24, 0, 0, 1, 0, 99, 0, 0, 0],
+        // KeyUpdate followed by a truncated KeyUpdate frame.
+        &[24, 0, 0, 1, 0, 24, 0],
+        // KeyUpdate followed by one trailing byte.
+        &[24, 0, 0, 1, 0, 0],
+    ];
+    for frame in cases {
+        let (client, _server) = connected_pair();
+        let (keys, state) = test_key_backend();
+        let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(client), keys);
+        let mut records =
+            std::collections::VecDeque::from([(frame.to_vec(), ktls::RECORD_TYPE_HANDSHAKE)]);
+        let error = read_data_with_records(&mut connection, &mut records).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::InvalidData,
+            "{frame:?}: {error}"
+        );
+        assert_eq!(state.borrow().rx_updates, 0);
+        let mut later =
+            std::collections::VecDeque::from([(b"stale".to_vec(), ktls::RECORD_TYPE_DATA)]);
+        let again = read_data_with_records(&mut connection, &mut later).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::InvalidData);
+        assert!(!later.is_empty());
+    }
+}
+
+#[test]
+fn ktls_rx_key_install_failure_fails_closed_without_accepting_new_key_data() {
+    let (client, _server) = connected_pair();
+    let (keys, state) = test_key_backend();
+    state.borrow_mut().fail_rx = true;
+    let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(client), keys);
+    let mut records = std::collections::VecDeque::from([
+        (
+            ktls::KEY_UPDATE_NOT_REQUESTED_MESSAGE.to_vec(),
+            ktls::RECORD_TYPE_HANDSHAKE,
+        ),
+        (b"accepted?".to_vec(), ktls::RECORD_TYPE_DATA),
+    ]);
+    let mut recv_calls = 0;
+    let mut buffer = [0_u8; 16];
+    let error = connection
+        .read_with(&mut buffer, |out| {
+            recv_calls += 1;
+            let (record, record_type) = records
+                .pop_front()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+            out[..record.len()].copy_from_slice(&record);
+            Ok((record.len(), record_type))
+        })
+        .unwrap_err();
+    assert_eq!(recv_calls, 1, "must not read past the failed key install");
+    assert_eq!(error.to_string(), "injected RX key install failure");
+    assert_eq!(state.borrow().rx_updates, 0);
+    assert_eq!(records.len(), 1);
+
+    // Even after the fault clears, the poisoned connection refuses reads
+    // without touching the socket again.
+    state.borrow_mut().fail_rx = false;
+    let error = connection
+        .read_with(&mut buffer, |_| panic!("poisoned reader called recv"))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "injected RX key install failure");
+}
+
+#[test]
+fn ktls_tx_key_install_failure_fails_closed() {
+    let (client, _server) = connected_pair();
+    let (keys, state) = test_key_backend();
+    state.borrow_mut().fail_tx_install = true;
+    let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(client), keys);
+    let mut records = std::collections::VecDeque::from([(
+        vec![24, 0, 0, 1, ktls::KEY_UPDATE_REQUEST_REQUESTED],
+        ktls::RECORD_TYPE_HANDSHAKE,
+    )]);
+    let error = read_data_with_records(&mut connection, &mut records).unwrap_err();
+    assert_eq!(error.to_string(), "injected TX key install failure");
+    assert_eq!(state.borrow().rx_updates, 1);
+    assert_eq!(state.borrow().tx_prepared, 1);
+    assert_eq!(state.borrow().tx_updates, 0);
+    assert_eq!(
+        connection.write(b"app").unwrap_err().to_string(),
+        "injected TX key install failure"
+    );
+}
+
+#[test]
+fn ktls_key_update_must_end_its_record() {
+    let (client, _server) = connected_pair();
+    let (keys, state) = test_key_backend();
+    let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(client), keys);
+    let error = connection
+        .record_handshake(
+            &ktls::KEY_UPDATE_NOT_REQUESTED_MESSAGE,
+            ktls::KEY_UPDATE_NOT_REQUESTED_MESSAGE.len(),
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("must end its record"), "{error}");
+    assert_eq!(state.borrow().rx_updates, 0);
+}
+
+fn read_data_within_control_budget(
+    connection: &mut KtlsConnection,
+    records: &mut std::collections::VecDeque<(Vec<u8>, u8)>,
+) -> io::Result<Vec<u8>> {
+    loop {
+        match read_data_with_records(connection, records) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            result => return result,
+        }
+    }
+}
+
+#[test]
+fn ktls_key_update_temper_cap_resets_on_application_data() {
+    let (client, _server) = connected_pair();
+    let (keys, state) = test_key_backend();
+    let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(client), keys);
+    let updates = || -> Vec<(Vec<u8>, u8)> {
+        (0..TLS13_MAX_KEY_UPDATES_PER_INTERVAL)
+            .map(|_| {
+                (
+                    ktls::KEY_UPDATE_NOT_REQUESTED_MESSAGE.to_vec(),
+                    ktls::RECORD_TYPE_HANDSHAKE,
+                )
+            })
+            .collect()
+    };
+    let make_batch = |data: &[u8]| {
+        let mut records: std::collections::VecDeque<(Vec<u8>, u8)> =
+            updates().into_iter().collect();
+        records.push_back((data.to_vec(), ktls::RECORD_TYPE_DATA));
+        records
+    };
+
+    let mut first = make_batch(b"a");
+    assert_eq!(
+        read_data_within_control_budget(&mut connection, &mut first).unwrap(),
+        b"a"
+    );
+    assert_eq!(
+        state.borrow().rx_updates,
+        u32::from(TLS13_MAX_KEY_UPDATES_PER_INTERVAL)
+    );
+
+    // Application data resets the interval, so another full batch succeeds
+    // instead of failing at the 33rd update.
+    let mut second = make_batch(b"b");
+    assert_eq!(
+        read_data_within_control_budget(&mut connection, &mut second).unwrap(),
+        b"b"
+    );
+    assert_eq!(
+        state.borrow().rx_updates,
+        2 * u32::from(TLS13_MAX_KEY_UPDATES_PER_INTERVAL)
+    );
+}
+
+#[test]
+fn ktls_more_than_32_key_updates_in_one_interval_fail_closed() {
+    let (client, _server) = connected_pair();
+    let (keys, state) = test_key_backend();
+    let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(client), keys);
+    let mut records: std::collections::VecDeque<(Vec<u8>, u8)> =
+        (0..u16::from(TLS13_MAX_KEY_UPDATES_PER_INTERVAL) + 1)
+            .map(|_| {
+                (
+                    ktls::KEY_UPDATE_NOT_REQUESTED_MESSAGE.to_vec(),
+                    ktls::RECORD_TYPE_HANDSHAKE,
+                )
+            })
+            .collect();
+    records.push_back((b"stale".to_vec(), ktls::RECORD_TYPE_DATA));
+
+    let error = read_data_within_control_budget(&mut connection, &mut records).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("too many"), "{error}");
+    assert_eq!(
+        state.borrow().rx_updates,
+        u32::from(TLS13_MAX_KEY_UPDATES_PER_INTERVAL)
+    );
+    assert_eq!(
+        records.len(),
+        1,
+        "stale application record must remain unread"
+    );
+    // The poisoning error is sticky and does not consume later records.
+    let error = read_data_with_records(&mut connection, &mut records).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(records.len(), 1);
+}
+
+#[test]
+fn ktls_key_update_split_across_handshake_records_is_processed_once_complete() {
+    let (client, _server) = connected_pair();
+    let (keys, state) = test_key_backend();
+    let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(client), keys);
+    let mut records = std::collections::VecDeque::from([
+        (vec![24, 0, 0], ktls::RECORD_TYPE_HANDSHAKE),
+        (vec![1, 0], ktls::RECORD_TYPE_HANDSHAKE),
+        (b"z".to_vec(), ktls::RECORD_TYPE_DATA),
+    ]);
+    let data = read_data_with_records(&mut connection, &mut records).unwrap();
+    assert_eq!(data, b"z");
+    assert_eq!(state.borrow().rx_updates, 1);
+}
+
+/// Real kernel kTLS TLS 1.3 key update round trip. The server sends
+/// `KeyUpdate(update_requested)` plus data under its new TX key; the client
+/// must update RX before reading that data, send its own KeyUpdate under the
+/// old TX key, then install the new TX key before its next application data.
+#[test]
+fn tls13_ktls_key_update_round_trip_uses_new_keys_both_directions() {
+    use std::io::Read as _;
+    if !super::ktls::supports(
+        ProtocolVersion::TLSv1_3,
+        CipherSuite::TLS13_AES_256_GCM_SHA384,
+    ) {
+        return;
+    }
+    let cert_key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert = cert_key.cert.der().clone();
+    let key = PrivatePkcs8KeyDer::from(cert_key.signing_key.serialize_der());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        let mut server_config = test_server_config(cert, key);
+        server_config.send_tls13_tickets = 0;
+        let mut conn = ServerConnection::new(Arc::new(server_config)).unwrap();
+        while conn.is_handshaking() {
+            conn.complete_io(&mut stream)?;
+        }
+        // Update server TX keys and send data under them. The client's RX key
+        // must update before it reads this application data.
+        conn.refresh_traffic_keys()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        conn.writer().write_all(b"world2")?;
+        while conn.wants_write() {
+            conn.write_tls(&mut stream)?;
+        }
+        let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+        let mut reply = [0_u8; 5];
+        tls.read_exact(&mut reply)?;
+        assert_eq!(&reply, b"reply");
+        let mut again = [0_u8; 5];
+        tls.read_exact(&mut again)?;
+        assert_eq!(&again, b"again");
+        tls.conn.send_close_notify();
+        tls.flush()
+    });
+
+    let client_stream = TcpStream::connect(addr).unwrap();
+    client_stream.set_nonblocking(true).unwrap();
+    let mut connection = TlsTcpConnection::tls_with_config(
+        client_stream,
+        "localhost",
+        test_client_config_tls13_aes256_gcm(),
+        &TEST_COUNTERS,
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "handshake timed out");
+        match connection.flush() {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(error) => panic!("handshake failed: {error}"),
+        }
+    }
+    assert!(connection.is_ktls(), "client did not enter kTLS");
+
+    let mut received = [0_u8; 6];
+    let mut filled = 0;
+    while filled < received.len() {
+        assert!(std::time::Instant::now() < deadline, "read timed out");
+        match connection.read(&mut received[filled..]) {
+            Ok(0) => panic!("unexpected EOF before key update data"),
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(error) => panic!("read after peer key update failed: {error}"),
+        }
+    }
+    assert_eq!(&received, b"world2");
+
+    // Client application data now uses the updated TX key installed after the
+    // response KeyUpdate was sent under the old key.
+    let mut written = 0;
+    while written < 5 {
+        assert!(std::time::Instant::now() < deadline, "write timed out");
+        match connection.write(&b"reply"[written..]) {
+            Ok(0) => panic!("unexpected zero write"),
+            Ok(count) => written += count,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(error) => panic!("write after peer key update failed: {error}"),
+        }
+    }
+
+    // A locally initiated KeyUpdate goes out under the old key and installs
+    // the next TX key before the following write.
+    connection.refresh_traffic_keys().unwrap();
+    let mut written = 0;
+    while written < 5 {
+        assert!(std::time::Instant::now() < deadline, "write timed out");
+        match connection.write(&b"again"[written..]) {
+            Ok(0) => panic!("unexpected zero write"),
+            Ok(count) => written += count,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(error) => panic!("write after local key update failed: {error}"),
+        }
+    }
+    server
+        .join()
+        .expect("server thread panicked")
+        .expect("server key update exchange failed");
+}
+
+#[test]
+fn tls_record_accounting_is_conservative_and_version_scoped() {
+    assert_eq!(tls_records_for_bytes(0), 0);
+    assert_eq!(tls_records_for_bytes(1), 1);
+    assert_eq!(tls_records_for_bytes(16 * 1024), 1);
+    assert_eq!(tls_records_for_bytes(16 * 1024 + 1), 2);
+    assert_eq!(
+        tls_tx_record_limit(ProtocolVersion::TLSv1_3),
+        AES_GCM_TX_RECORD_LIMIT
+    );
+    assert_eq!(
+        tls_tx_record_limit(ProtocolVersion::TLSv1_2),
+        AES_GCM_TX_RECORD_LIMIT
+    );
+    const {
+        assert!(
+            AES_GCM_TX_RECORD_LIMIT < 1 << 23,
+            "the soft limit must stay far below RFC 9846's 2^24.5 AES-GCM bound"
+        );
+        assert!(
+            AES_GCM_TX_RECORD_LIMIT < 1 << 24,
+            "TLS 1.2 must close before rustls' 2^24 confidentiality bound"
+        );
+    }
+}
+
+#[test]
+fn tls12_ktls_tx_record_limit_fails_closed_before_aead_limit() {
+    let (client, _server) = connected_pair();
+    let (keys, state) = test_key_backend();
+    let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(client), keys);
+    connection.version = ProtocolVersion::TLSv1_2;
+    connection.set_tx_record_limit_for_test(2);
+
+    assert_eq!(connection.write(b"a").unwrap(), 1);
+    assert_eq!(connection.tx_records_for_test(), 1);
+    let error = connection.write(b"b").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    assert!(error.to_string().contains("TLS 1.2"), "{error}");
+    assert_eq!(connection.tx_records_for_test(), 1);
+    assert_eq!(state.borrow().tx_prepared, 0);
+    assert_eq!(state.borrow().tx_updates, 0);
+    assert!(connection.control_capture.as_ref().unwrap().is_empty());
+
+    // The connection stays poisoned without sending or rotating a record.
+    let error = connection.write(b"b").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    assert_eq!(connection.tx_records_for_test(), 1);
+    assert_eq!(state.borrow().tx_prepared, 0);
+    assert_eq!(state.borrow().tx_updates, 0);
+}
+
+#[test]
+fn ktls_production_tx_record_budget_proactively_rotates_before_limit() {
+    let (client, _server) = connected_pair();
+    let (keys, state) = test_key_backend();
+    let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(client), keys);
+    connection.set_tx_record_limit_for_test(3);
+    connection.hold_tx_update = true;
+
+    assert_eq!(connection.write(b"a").unwrap(), 1);
+    assert_eq!(connection.tx_records_for_test(), 1);
+    assert_eq!(connection.write(b"b").unwrap(), 1);
+    assert_eq!(connection.tx_records_for_test(), 2);
+    assert_eq!(state.borrow().tx_prepared, 0);
+    assert_eq!(state.borrow().tx_updates, 0);
+    assert!(connection.control_capture.as_ref().unwrap().is_empty());
+
+    // The next application record would leave no room for the KeyUpdate
+    // record under the old key, so production accounting rotates first and
+    // gates the write until the new TX key is installed.
+    let blocked = connection.write(b"c").unwrap_err();
+    assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(
+        connection.control_capture.as_ref().unwrap().as_slice(),
+        &[(
+            ktls::KEY_UPDATE_NOT_REQUESTED_MESSAGE.to_vec(),
+            ktls::RECORD_TYPE_HANDSHAKE
+        )]
+    );
+    assert_eq!(state.borrow().tx_prepared, 1);
+    assert_eq!(state.borrow().tx_updates, 0);
+
+    connection.hold_tx_update = false;
+    connection.progress_tx_update().unwrap();
+    assert_eq!(state.borrow().tx_updates, 1);
+    assert_eq!(connection.tx_records_for_test(), 0);
+    assert_eq!(connection.write(b"c").unwrap(), 1);
+    assert_eq!(connection.tx_records_for_test(), 1);
+    assert_eq!(
+        state.borrow().events.as_slice(),
+        ["prepare_tx", "install_tx"]
+    );
+}
+
+#[test]
+fn ktls_proactive_rotation_failure_fails_closed_before_writing_data() {
+    let (client, _server) = connected_pair();
+    let (keys, state) = test_key_backend();
+    state.borrow_mut().fail_tx_install = true;
+    let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(client), keys);
+    connection.set_tx_record_limit_for_test(2);
+
+    assert_eq!(connection.write(b"a").unwrap(), 1);
+    assert_eq!(connection.tx_records_for_test(), 1);
+    let error = connection.write(b"b").unwrap_err();
+    assert_eq!(error.to_string(), "injected TX key install failure");
+    assert_eq!(state.borrow().tx_prepared, 1);
+    assert_eq!(state.borrow().tx_updates, 0);
+    assert_eq!(
+        connection.write(b"b").unwrap_err().to_string(),
+        "injected TX key install failure"
+    );
+    assert_eq!(connection.tx_records_for_test(), 1);
+}
+
+#[test]
+fn ktls_control_record_send_failure_poisons_before_installing_tx_key() {
+    let (client, _server) = connected_pair();
+    let (keys, state) = test_key_backend();
+    let mut connection = KtlsConnection::for_test(CompioTcpStream::from_std(client), keys);
+    // Use the real Std control-record sendmsg path, then make the socket
+    // reject sends.
+    connection.control_capture = None;
+    connection
+        .stream
+        .shutdown(std::net::Shutdown::Write)
+        .unwrap();
+    let mut records = std::collections::VecDeque::from([(
+        vec![24, 0, 0, 1, ktls::KEY_UPDATE_REQUEST_REQUESTED],
+        ktls::RECORD_TYPE_HANDSHAKE,
+    )]);
+    let mut buffer = [0_u8; 8];
+    let error = connection
+        .read_with(&mut buffer, |out| {
+            let (record, record_type) = records
+                .pop_front()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+            out[..record.len()].copy_from_slice(&record);
+            Ok((record.len(), record_type))
+        })
+        .unwrap_err();
+    assert_ne!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(state.borrow().rx_updates, 1);
+    assert_eq!(state.borrow().tx_prepared, 1);
+    assert_eq!(state.borrow().tx_updates, 0);
+    // The connection is poisoned: the real send error is surfaced on the
+    // next visit without another recv or TX key install.
+    let error2 = connection
+        .read_with(&mut buffer, |_out| {
+            panic!("poisoned connection called recv");
+        })
+        .unwrap_err();
+    assert_eq!(error2.kind(), error.kind());
+    assert_eq!(connection.write(b"app").unwrap_err().kind(), error.kind());
 }

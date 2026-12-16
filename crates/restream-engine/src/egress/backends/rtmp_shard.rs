@@ -14,8 +14,6 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use rustls::ClientConfig;
-
 use crate::config::{DEFAULT_EGRESS_DRAIN_TIMEOUT, DEFAULT_EGRESS_LEAF_CAPACITY};
 use crate::egress::backend::{CloseReason, EngineProgress, ProtocolEngine, Readiness};
 use crate::egress::command::{EgressCommand, OutputId, OutputSpec, ProtocolSpec};
@@ -330,7 +328,9 @@ where
     /// each visit receives a fresh absolute deadline.
     budget_config: WorkBudgetConfig,
     chunk_size: u32,
-    rtmps_client_config: Arc<ClientConfig>,
+    /// Shared trust-root handle; new TLS connections read its current config
+    /// without filesystem I/O on the shard thread.
+    rtmps_client_config: crate::egress::tls::TrustRootHandle,
     leaves: LeafArena<RtmpFabricLeaf>,
     output_sockets: HashMap<OutputId, RtmpLeafSocket>,
     ready: ReadyQueue,
@@ -379,7 +379,7 @@ where
         feed: RingFeed,
         budget: WorkBudgetConfig,
         chunk_size: u32,
-        rtmps_client_config: Arc<ClientConfig>,
+        rtmps_client_config: impl Into<crate::egress::tls::TrustRootHandle>,
         resolver: Option<Arc<Resolver>>,
         startup_source: S,
     ) -> Self {
@@ -395,7 +395,7 @@ where
             feed,
             budget_config: budget,
             chunk_size,
-            rtmps_client_config,
+            rtmps_client_config: rtmps_client_config.into(),
             leaves: LeafArena::with_capacity(DEFAULT_EGRESS_LEAF_CAPACITY),
             output_sockets: HashMap::new(),
             ready: ReadyQueue::with_capacity(DEFAULT_EGRESS_LEAF_CAPACITY),

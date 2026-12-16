@@ -19,8 +19,6 @@ use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rustls::ClientConfig;
-
 use super::compio_tcp::CompioTcpStream;
 use super::compio_tcp::TcpConnectAttempt;
 use super::compio_tcp::TlsTcpConnection;
@@ -77,7 +75,7 @@ enum Conn {
         stream: CompioTcpStream,
         deadline: Instant,
     },
-    Open(TlsTcpConnection),
+    Open(Box<TlsTcpConnection>),
 }
 
 struct Slot {
@@ -136,7 +134,9 @@ impl Slot {
 pub(crate) struct HlsPutShardBackend<P: RtmpReadinessPoller> {
     poller: P,
     store: Arc<HlsStore>,
-    client_config: Arc<ClientConfig>,
+    /// Shared trust-root handle; new TLS connections read its current config
+    /// without filesystem I/O on the shard thread.
+    client_config: crate::egress::tls::TrustRootHandle,
     resolver: Arc<Resolver>,
     /// The resolver's answers. Unbounded so a resolver thread never blocks
     /// on, or drops, an answer: one per lookup, each by its deadline.
@@ -191,14 +191,14 @@ impl<P: RtmpReadinessPoller> HlsPutShardBackend<P> {
     pub(crate) fn new(
         poller: P,
         store: Arc<HlsStore>,
-        client_config: Arc<ClientConfig>,
+        client_config: impl Into<crate::egress::tls::TrustRootHandle>,
         leaf_capacity: usize,
     ) -> Self {
         let (resolved_tx, resolved_rx) = flume::unbounded();
         Self {
             poller,
             store,
-            client_config,
+            client_config: client_config.into(),
             resolver: crate::resolver::shared(),
             resolved_tx,
             resolved_rx,
@@ -384,7 +384,7 @@ impl<P: RtmpReadinessPoller> HlsPutShardBackend<P> {
             match TlsTcpConnection::tls_with_config(
                 stream,
                 &slot.target.host,
-                self.client_config.clone(),
+                self.client_config.client_config(),
                 &HLS_PUT_TLS_COUNTERS,
             ) {
                 Ok(connection) => connection,
@@ -408,7 +408,7 @@ impl<P: RtmpReadinessPoller> HlsPutShardBackend<P> {
             self.connection_failed(key, &error.message);
             return;
         }
-        slot.conn = Conn::Open(connection);
+        slot.conn = Conn::Open(Box::new(connection));
         self.enqueue(key);
     }
 
@@ -573,7 +573,7 @@ impl<P: RtmpReadinessPoller> HlsPutShardBackend<P> {
             self.fail_exchange(key, now, "connection closed");
             return Some(SlotPhase::Again);
         };
-        let step = exchange.advance(connection, &mut self.scratch);
+        let step = exchange.advance(connection.as_mut(), &mut self.scratch);
         connection.resume_receive();
         match step {
             ExchangeStep::Done(response) => {
@@ -640,7 +640,7 @@ impl<P: RtmpReadinessPoller> HlsPutShardBackend<P> {
         let Conn::Open(connection) = &mut slot.conn else {
             return false;
         };
-        if !peer_closed_idle(connection, &mut self.scratch) {
+        if !peer_closed_idle(connection.as_mut(), &mut self.scratch) {
             return false;
         }
         self.drop_connection(key);

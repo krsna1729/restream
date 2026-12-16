@@ -30,7 +30,8 @@ Verdicts:
 | Tokio CONTROL | `restream-tokio` workers | API, DB, reconciler, pipeline and session lifecycle, HTTP HLS serving and push requests, Reqwest HLS PUT fallback, diagnostic RTMP play reader |
 | RTMP ingress | `restream-rtmp-compio-owner-N` (`RESTREAM_RTMP_INGRESS_OWNERS`, default 1) | RTMP parse and publish to completion; direct RTMP play sockets |
 | SRT ingress | `srt-in-PORT[-N]` (`RESTREAM_SRT_INGRESS_OWNERS`, default 1) | SRT receive, TS demux and publish to completion; direct SRT play |
-| MoQ ingest and origin | `moq-ingest` (one Compio runtime) | MoQ/QUIC and WebTransport sessions, CMAF demux, publish, local origin |
+| MoQ ingest | `moq-ingest` (one Compio runtime) | MoQ/QUIC and WebTransport sessions, handshake, CMAF demux, publish, listener-side viewer sessions |
+| MoQ origin | `moq-origin` (one Compio runtime) | served generations, source-ring pumps, track-set watchers and shared-`Bytes` fanout to listener-side viewer sessions |
 | Media executor | `restream-media` (fixed pool, `RESTREAM_MEDIA_WORKERS`) | Shared SRT TS muxing, audio routers, HLS segmenting, recording feed, file ingest demux, HLS push/pull assembly |
 | Egress shards | `egress-shard-N` (one Compio runtime each) | RTMP/RTMPS, SRT, HLS PUT, MoQ, sink and pipeline leaves ([Egress architecture](egress-architecture.md)) |
 | Name resolution | `dns-resolve` (16 available, one replaced when its lookup passes the 500 ms slow threshold, at most 128; one process pool) and `dns-deadline` (`crates/restream-engine/src/resolver.rs`) | Blocking `getaddrinfo` for every hostname: egress (RTMP, SRT, HLS PUT, MoQ), HLS pull, SRT caller |
@@ -45,6 +46,7 @@ flowchart LR
     RtmpIn["restream-rtmp-compio-owner-N"] -->|C1| Ring[("RingBuffer")]
     SrtIn["srt-in-PORT"] -->|C3| Ring
     MoqIn["moq-ingest"] -->|MQ3| Ring
+    Ring -->|MQ5| MoqOrigin["moq-origin"]
     Media["restream-media"] -->|C11, C14| Ring
     Ring -->|C4| Mux["SharedTsMux on restream-media"]
     Mux --> Ts[("TsChunkRing")]
@@ -86,20 +88,24 @@ Tokio runtime with a fixed worker count (`crates/restream-engine/src/executor.rs
 MoQ (moq-lite and IETF MOQT via `moq-net`, hang and MSF catalogs) runs over
 Compio QUIC: the leaf transport in `crates/restream-engine/src/moq_transport/`,
 ingest and the local origin in `crates/restream-engine/src/moq/`, and relay
-output in `crates/restream-engine/src/egress/backends/moq/`. Ingest and the
-local origin share the `moq-ingest` thread. Relay output (`moqt://`) runs on
+output in `crates/restream-engine/src/egress/backends/moq/`. The ingest
+listener's transport sessions and frame conversion run on `moq-ingest`; served
+origin generations, source-ring pumps and track-set watchers run on the
+dedicated `moq-origin` owner, reached over one bounded attach command channel
+and a one-slot last-viewer retire wake. Relay output (`moqt://`) runs on
 egress shards. No MoQ media runs on CONTROL.
 
 | # | Crossing | Mechanism | Rate | Bound | Verdict |
 |---|---|---|---|---|---|
-| MQ1 | Listener start and stop | `listener::start` spawns `moq-ingest` with its own Compio runtime and reports readiness on a oneshot. Shutdown cancels a `CancellationToken`; the listener drains sessions for up to 1 s | once per process | — | **Justified.** |
+| MQ1 | Listener start and stop | `listener::start` spawns `moq-origin` and `moq-ingest`, each with its own Compio runtime, and waits for both ready (origin first, then the bound endpoint) on oneshots. A failed start cancels the shared run token, awaits both sentinels and joins both threads before returning. Shutdown cancels one shared `CancellationToken`; the listener drains sessions for up to 1 s and the origin drains viewer grants and in-flight attaches for up to 1 s. Either thread ending cancels the other; `MoqListener::run` returns only after both threads end | once per process | — | **Justified.** |
 | MQ2 | Publisher admission and probe: `moq-ingest` → CONTROL → `moq-ingest` | `TokioLifecycle::admit` and `apply_probe` spawn CONTROL tasks and return `Admission` or a replacement ring on a oneshot; `finish` is fire-and-forget at disconnect | once per session; probe at most once | `RESTREAM_MOQ_MAX_CONNECTIONS` (64); probe hold 4 MiB / 2 s | **Justified.** |
 | MQ3 | MoQ track → ring | Track pumps run as futures inside the session on `moq-ingest`. `IngestTrack::push` converts hang frames or demuxes CMAF fragments; `PublisherMedia` gates, maps timestamps and publishes | per frame | 16 MiB per frame; CMAF init ≤ 1 MiB; ≤ 1 video and ≤ 8 AAC tracks | **No media crossing.** |
-| MQ4 | Origin attach: `moq-ingest` → CONTROL → `moq-ingest` | `Origin::attach` spawns a CONTROL lookup that returns the pipeline's ring and `MoqPublishStartup` | first viewer of a pipeline | `RESTREAM_MOQ_ORIGIN_MAX_VIEWERS` (64) | **Justified.** |
-| MQ5 | Ring → local origin | The ring's publication subscriber calls `ChannelWake::wake` on the producer thread (`flume::bounded(1)`, `try_send`). One Compio pump per served pipeline reads the ring and writes shared-`Bytes` hang frames to every viewer session | per publication, coalesced | 1 queued wake per pipeline; 64 units / ~1 MiB per pump batch | **Justified.** |
+| MQ4 | Origin attach: `moq-ingest` ↔ `moq-origin` (with engine lookups) | The listener admits the token, then sends `OriginCommand::Attach { pipeline_id, reply }` over a bounded `flume` channel (`max_connections.max(1)`). The owner spawns one per-attach task under a panic boundary; `Origin::attach` resolves the pipeline through the runtime-agnostic engine locks (per-pipeline attach lock before selection) and replies with a `Send` `OriginSession` (broadcast `Consumer`, closed token, shared viewer count and retire wake sender). The listener completes the paused handshake on its own transport task | one per viewer; queue bounded by `max_connections`, viewer slots by `origin_max_viewers` | `RESTREAM_MOQ_ORIGIN_MAX_VIEWERS` (64); `RESTREAM_MOQ_MAX_CONNECTIONS` command slots; attach can wait without blocking either owner | **Justified.** |
+| MQ5 | Ring → local origin → viewer sessions | The ring's publication subscriber calls `ChannelWake::wake` on the producer thread (`flume::bounded(1)`, `try_send`). One Compio pump per served pipeline on `moq-origin` reads the ring in batches and writes shared-`Bytes` hang frames; moq-net fans those frames to the listener-side viewer sessions without copying payloads | per publication, coalesced; per frame fanout | 1 queued wake per pipeline; 64 units / ~1 MiB per pump batch; broadcast cache about two GOPs (latest group retained) and per-viewer broadcast flow control | **Justified.** Payload bytes cross as immutable shared `Bytes`. |
 | MQ6 | Output control: CONTROL → MoQ shard | `run_moq_fabric` installs a `MoqPublishStartup` in `SharedMoqStartupSource`, then dispatches `Add`; `Remove` at the end. Same command channel as W2 | per output attempt | W2 | **Justified.** |
 | MQ7 | Ring → MoQ relay egress | Feed wakes as W1. `MoqShardBackend` visits leaves; `MoqEngine` reads `RingFeed` and writes the broadcast. Each output has one Compio connection task on the shard runtime, linked by `LeafLink` | per bounded visit | `RESTREAM_EGRESS_VISIT_MAX_UNITS` and `_BYTES` per visit (the publisher does not check the time budget); one connection task per output | **No media crossing.** |
 | MQ8 | MoQ relay DNS | The connection task awaits `Resolver::resolve` (W5); IP literals skip the pool | per connect | 5 s deadline (`DEFAULT_RESOLVE_TIMEOUT`) | **Justified.** As W5. |
+| MQ9 | Viewer leave / generation retirement: `moq-ingest` → `moq-origin` | `OriginSession::drop` releases a packed atomic viewer count; the last viewer sets its retire bit and does a non-blocking `try_send(())` on the origin's shared one-slot retire wake (one `flume::bounded(1)` channel for all generations). The owner drains every retired generation in one pass before each command and on the wake, closing and removing them | once per viewer leave; last-viewer leaves coalesce to at most one queued wake process-wide per origin owner | one retire bit per generation and one process-wide queued wake; no media payload | **Justified.** No owner waits on a full channel; a full wake already has a pending signal |
 
 ## Control and wake crossings
 

@@ -61,7 +61,7 @@ impl HlsPutTarget {
     pub(crate) fn request_target(&self, request: &UploadRequest) -> String {
         let url = match request.target {
             UploadTarget::Playlist { .. } => self.playlist_url.clone(),
-            UploadTarget::Segment { .. } => {
+            UploadTarget::Init | UploadTarget::Segment { .. } => {
                 derive_hls_upload_url(&self.playlist_url, &request.file_name)
             }
         };

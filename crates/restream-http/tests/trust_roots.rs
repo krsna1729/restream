@@ -56,6 +56,24 @@ fn clients_trust_webpki_roots_and_named_pem_roots_without_a_process_provider() {
             let status = get(named, address).await.expect("classical TLS peer works");
             assert_eq!(status, reqwest::StatusCode::OK);
             assert_eq!(server.await.unwrap(), NamedGroup::X25519);
+
+            let pq_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
+            let pq_cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+                .unwrap()
+                .self_signed(&pq_key)
+                .unwrap();
+            let pq_pem = pq_cert.pem();
+            let pq = rcgen::CertifiedKey {
+                cert: pq_cert,
+                signing_key: pq_key,
+            };
+            let (address, server) = start_origin(aws_lc_rs::default_provider(), &pq).await;
+            let named = restream_http::client_builder_with_pem_roots(pq_pem.as_bytes()).unwrap();
+            let status = get(named, address)
+                .await
+                .expect("its ML-DSA PEM root is trusted");
+            assert_eq!(status, reqwest::StatusCode::OK);
+            assert_eq!(server.await.unwrap(), NamedGroup::X25519MLKEM768);
         });
 
     // reqwest would have panicked building a client without one; none of

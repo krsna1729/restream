@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use compio::quic::{ClientConfig, Endpoint, ServerConfig};
+use restream_core::pem_limits::{MAX_CERTIFICATE_BYTES, MAX_CERTIFICATES, MAX_PEM_BYTES};
 
 use restream_moq::tls::*;
 
@@ -13,6 +14,29 @@ fn self_signed() -> (Vec<u8>, Vec<u8>) {
         certified.cert.pem().into_bytes(),
         certified.signing_key.serialize_pem().into_bytes(),
     )
+}
+
+/// A self-signed certificate using `algorithm`: (certificate PEM, key PEM).
+fn self_signed_with(algorithm: &'static rcgen::SignatureAlgorithm) -> (Vec<u8>, Vec<u8>) {
+    let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    (cert.pem().into_bytes(), key.serialize_pem().into_bytes())
+}
+
+/// A valid PEM certificate whose DER exceeds `MAX_CERTIFICATE_BYTES`.
+fn oversized_cert_pem() -> Vec<u8> {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    params
+        .custom_extensions
+        .push(rcgen::CustomExtension::from_oid_content(
+            &[1, 3, 6, 1, 4, 1, 57264, 99],
+            vec![0_u8; MAX_CERTIFICATE_BYTES],
+        ));
+    params.self_signed(&key).unwrap().pem().into_bytes()
 }
 
 /// Run one QUIC handshake over loopback; the ALPN the client negotiated, or
@@ -52,6 +76,14 @@ fn a_pinned_ca_completes_the_handshake_with_the_profile_alpn() {
 }
 
 #[test]
+fn pq_ml_dsa_certificate_still_completes_the_handshake() {
+    let (cert, key) = self_signed_with(&rcgen::PKCS_ML_DSA_65);
+    let server = server_config(&[ALPN], &cert, &key).unwrap();
+    let client = client_config(&[ALPN], Some(cert.as_slice()), false).unwrap();
+    assert_eq!(handshake(client, server), Some(ALPN.as_bytes().to_vec()));
+}
+
+#[test]
 fn an_untrusted_certificate_fails_without_the_pin() {
     let (cert, key) = self_signed();
     let server = server_config(&[ALPN], &cert, &key).unwrap();
@@ -83,6 +115,14 @@ fn unusable_pem_is_an_error() {
     assert!(server_config(&[ALPN], &key, &key).is_err());
     assert!(client_config(&[ALPN], Some(b"junk".as_slice()), false).is_err());
     assert!(client_config(&[ALPN], Some(key.as_slice()), false).is_err());
+    let malformed = b"-----BEGIN CERTIFICATE-----\nnot-base64\n-----END CERTIFICATE-----\n";
+    let error = server_config(&[ALPN], malformed, &key).unwrap_err();
+    assert!(error.contains("MoQ TLS certificate"), "{error}");
+    assert!(
+        client_config(&[ALPN], Some(malformed.as_slice()), false)
+            .unwrap_err()
+            .contains("MoQ TLS CA")
+    );
     // The checked-in RTMPS harness pair also serves MoQ.
     let fixture = |name: &str| {
         std::fs::read(
@@ -101,6 +141,52 @@ fn unusable_pem_is_an_error() {
 }
 
 #[test]
+fn pem_byte_limits_accept_exact_boundary_and_reject_oversized() {
+    let (cert, key) = self_signed();
+    let mut exact_cert = cert.clone();
+    exact_cert.resize(MAX_PEM_BYTES, b'\n');
+    let mut exact_key = key.clone();
+    exact_key.resize(MAX_PEM_BYTES, b'\n');
+    assert!(server_config(&[ALPN], &exact_cert, &exact_key).is_ok());
+    assert!(client_config(&[ALPN], Some(&exact_cert), false).is_ok());
+
+    let mut oversized_cert = exact_cert;
+    oversized_cert.push(b'\n');
+    let error = server_config(&[ALPN], &oversized_cert, &key).unwrap_err();
+    assert!(error.contains("PEM limit"), "{error}");
+    let error = client_config(&[ALPN], Some(&oversized_cert), false).unwrap_err();
+    assert!(error.contains("PEM limit"), "{error}");
+
+    let mut oversized_key = exact_key;
+    oversized_key.push(b'\n');
+    let error = server_config(&[ALPN], &cert, &oversized_key).unwrap_err();
+    assert!(error.contains("MoQ TLS key"), "{error}");
+    assert!(error.contains("PEM limit"), "{error}");
+}
+
+#[test]
+fn certificate_count_limit_accepts_boundary_and_rejects_one_more() {
+    let (cert, key) = self_signed();
+    let exact = cert.repeat(MAX_CERTIFICATES);
+    assert!(server_config(&[ALPN], &exact, &key).is_ok());
+    assert!(client_config(&[ALPN], Some(&exact), false).is_ok());
+
+    let too_many = cert.repeat(MAX_CERTIFICATES + 1);
+    let error = server_config(&[ALPN], &too_many, &key).unwrap_err();
+    assert!(error.contains("certificate limit"), "{error}");
+    let error = client_config(&[ALPN], Some(&too_many), false).unwrap_err();
+    assert!(error.contains("certificate limit"), "{error}");
+}
+
+#[test]
+fn oversized_certificate_der_is_rejected_before_parsing() {
+    let oversized = oversized_cert_pem();
+    assert!(oversized.len() < MAX_PEM_BYTES, "{}", oversized.len());
+    let error = client_config(&[ALPN], Some(&oversized), false).unwrap_err();
+    assert!(error.contains("certificate limit"), "{error}");
+}
+
+#[test]
 fn the_pinned_hash_is_the_leaf_of_the_chain() {
     let (leaf, _) = self_signed();
     let (issuer, _) = self_signed();
@@ -111,6 +197,9 @@ fn the_pinned_hash_is_the_leaf_of_the_chain() {
     assert_eq!(leaf_sha256_hex(&leaf).as_deref(), Some(hash.as_str()));
     assert_ne!(leaf_sha256_hex(&issuer).as_deref(), Some(hash.as_str()));
     assert_eq!(leaf_sha256_hex(b"not a certificate"), None);
+    let mut oversized = leaf;
+    oversized.resize(MAX_PEM_BYTES + 1, b'\n');
+    assert_eq!(leaf_sha256_hex(&oversized), None);
 }
 
 /// A peer the listener never reads from can make it buffer at most
