@@ -5,8 +5,10 @@
 //! transport follows the same ingest rules:
 //!
 //! - Output-local numbering from 0 (YouTube: the first Media Playlist starts
-//!   at sequence 0), names `{session}-{n}.ts` with a per-attempt session
-//!   token, so names never repeat across restarts (YouTube, Akamai).
+//!   at sequence 0), names `{session}-{n}.ts` (MPEG-TS) or `{session}-{n}.m4s`
+//!   with a per-attempt session token, so names never repeat across restarts
+//!   (YouTube, Akamai). fMP4 uploads `{session}-init.mp4` first and lists it
+//!   in `EXT-X-MAP` with `EXT-X-VERSION:7`; TS keeps `EXT-X-VERSION:3`.
 //! - A late-starting output begins at the newest segment, not the store's
 //!   backlog.
 //! - Segment first, then a playlist of acknowledged segments only, once per
@@ -31,13 +33,15 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use reqwest::Url;
 
-use super::HlsStoreSnapshot;
+use super::{HlsSegmentFormat, HlsStoreSnapshot};
 
 mod delivery;
 use delivery::SegmentDelivery;
 
 pub(crate) const HLS_PLAYLIST_CONTENT_TYPE: &str = "application/vnd.apple.mpegurl";
 pub(crate) const HLS_SEGMENT_CONTENT_TYPE: &str = "video/mp2t";
+pub(crate) const HLS_FMP4_INIT_CONTENT_TYPE: &str = "video/mp4";
+pub(crate) const HLS_FMP4_SEGMENT_CONTENT_TYPE: &str = "video/iso.segment";
 
 /// Acknowledged segments each playlist lists (YouTube's example lists 3).
 const PLAYLIST_WINDOW: usize = 3;
@@ -53,6 +57,9 @@ const MIN_SEGMENT_RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum UploadTarget {
+    /// The fMP4 initialization segment, uploaded before the media it
+    /// describes.
+    Init,
     Segment {
         sequence: u64,
     },
@@ -113,17 +120,31 @@ pub(crate) enum ResultEffect {
     EndNotDelivered,
 }
 
+#[derive(Clone)]
+struct SegmentTag {
+    init_name: Option<String>,
+    discontinuity_sequence: u64,
+}
+
 struct PendingSegment {
     sequence: u64,
     duration: f64,
     data: Bytes,
     first_attempt: Option<Instant>,
+    tag: SegmentTag,
 }
 
 #[derive(Clone)]
 struct AckedSegment {
     sequence: u64,
     duration: f64,
+    tag: SegmentTag,
+}
+
+#[derive(Debug, Clone)]
+struct InFlightInit {
+    generation: u64,
+    name: String,
 }
 
 /// The request awaiting its result, with what acknowledging it needs (the
@@ -132,10 +153,25 @@ struct InFlight {
     target: UploadTarget,
     duration: f64,
     bytes: u64,
+    /// Identity of an in-flight init upload, so a late acknowledgement of a
+    /// replaced init cannot mark the current one acknowledged.
+    init: Option<InFlightInit>,
+    /// Which timeline/map a media segment belongs to when acknowledged.
+    segment: Option<SegmentTag>,
 }
 
 pub(crate) struct UploadPolicy {
     session: String,
+    /// Container of the current stream: MPEG-TS or fMP4.
+    format: HlsSegmentFormat,
+    /// fMP4 init segment and its uploaded state. `None` for MPEG-TS.
+    init_data: Option<Bytes>,
+    init_name: Option<String>,
+    init_generation: u64,
+    init_acked: bool,
+    /// HLS discontinuity sequence for the current stream. Raised when an
+    /// init/track change replaces the container timeline.
+    discontinuity_sequence: u64,
     /// Highest store index seen; `None` before the first publish.
     last_store_index: Option<u64>,
     next_sequence: u64,
@@ -169,6 +205,12 @@ impl UploadPolicy {
     pub(crate) fn new(session: String) -> Self {
         Self {
             session,
+            format: HlsSegmentFormat::Ts,
+            init_data: None,
+            init_name: None,
+            init_generation: 0,
+            init_acked: true,
+            discontinuity_sequence: 0,
             last_store_index: None,
             next_sequence: 0,
             pending: VecDeque::new(),
@@ -215,6 +257,9 @@ impl UploadPolicy {
         if self.ending || self.stopped.is_some() {
             return;
         }
+        if !self.sync_snapshot_format(snapshot) {
+            return;
+        }
         let Some(newest) = snapshot.segments.iter().map(|segment| segment.index).max() else {
             return;
         };
@@ -232,6 +277,10 @@ impl UploadPolicy {
                 .collect(),
         };
         self.last_store_index = Some(newest);
+        let tag = SegmentTag {
+            init_name: self.init_name.clone(),
+            discontinuity_sequence: self.discontinuity_sequence,
+        };
         for segment in fresh {
             self.delivery.published(
                 self.next_sequence,
@@ -243,6 +292,7 @@ impl UploadPolicy {
                 duration: segment.duration,
                 data: segment.data.clone(),
                 first_attempt: None,
+                tag: tag.clone(),
             });
             self.next_sequence = self.next_sequence.saturating_add(1);
         }
@@ -261,6 +311,47 @@ impl UploadPolicy {
     #[cfg(test)]
     pub(crate) fn pending_segments(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Adopt the snapshot's container and fMP4 init. Returns false when the
+    /// snapshot advertises fMP4 segments without an init segment.
+    fn sync_snapshot_format(&mut self, snapshot: &HlsStoreSnapshot) -> bool {
+        let format = snapshot.format;
+        if format != self.format {
+            if self.last_store_index.is_some() {
+                self.discontinuity_sequence = self.discontinuity_sequence.saturating_add(1);
+                self.init_generation = self.init_generation.saturating_add(1);
+            }
+            self.format = format;
+            self.init_data = None;
+            self.init_name = None;
+            self.init_acked = format == HlsSegmentFormat::Ts;
+            self.pending.clear();
+            self.window.clear();
+            self.sent_window.clear();
+            self.window_floor = self.next_sequence;
+            self.playlist_dirty = false;
+        }
+        if format == HlsSegmentFormat::Ts {
+            return true;
+        }
+        let Some(init) = snapshot.init_segment.as_ref() else {
+            return false;
+        };
+        if self.init_data.as_ref() != Some(init) {
+            if self.init_data.is_some() {
+                // A new init is a new timeline: drop unsent old media, keep
+                // acknowledged segments so the playlist can mark the map
+                // change with EXT-X-DISCONTINUITY.
+                self.init_generation = self.init_generation.saturating_add(1);
+                self.discontinuity_sequence = self.discontinuity_sequence.saturating_add(1);
+                self.pending.clear();
+            }
+            self.init_data = Some(init.clone());
+            self.init_name = Some(self.init_file_name());
+            self.init_acked = false;
+        }
+        true
     }
 
     /// Stop after one final playlist with `EXT-X-ENDLIST`; nothing more is
@@ -292,6 +383,34 @@ impl UploadPolicy {
             // Everything it would list was dropped: nothing to send.
             self.playlist_dirty = false;
         }
+        if self.format == HlsSegmentFormat::Fmp4
+            && !self.init_acked
+            && (!self.pending.is_empty() || !self.window.is_empty())
+            && let Some(body) = self.init_data.clone()
+        {
+            let file_name = self
+                .init_name
+                .clone()
+                .unwrap_or_else(|| self.init_file_name());
+            let target = UploadTarget::Init;
+            self.in_flight = Some(InFlight {
+                target: target.clone(),
+                duration: 0.0,
+                bytes: body.len() as u64,
+                init: Some(InFlightInit {
+                    generation: self.init_generation,
+                    name: file_name.clone(),
+                }),
+                segment: None,
+            });
+            return Next::Put(UploadRequest {
+                target,
+                file_name,
+                content_type: HLS_FMP4_INIT_CONTENT_TYPE,
+                body,
+                fresh_connection: self.attempts > 0,
+            });
+        }
         // YouTube: a playlist after every segment, also when catching up.
         if self.playlist_dirty || (self.ending && !self.window.is_empty()) {
             return Next::Put(self.playlist_request());
@@ -316,15 +435,18 @@ impl UploadPolicy {
                 sequence: front.sequence,
             };
             let (sequence, duration, body) = (front.sequence, front.duration, front.data.clone());
+            let tag = front.tag.clone();
             self.in_flight = Some(InFlight {
                 target: target.clone(),
                 duration,
                 bytes: body.len() as u64,
+                init: None,
+                segment: Some(tag),
             });
             return Next::Put(UploadRequest {
                 target,
                 file_name: self.segment_name(sequence),
-                content_type: HLS_SEGMENT_CONTENT_TYPE,
+                content_type: self.segment_content_type(),
                 body,
                 fresh_connection: self.attempts > 0,
             });
@@ -348,6 +470,8 @@ impl UploadPolicy {
             target: target.clone(),
             duration: 0.0,
             bytes: body.len() as u64,
+            init: None,
+            segment: None,
         });
         UploadRequest {
             target,
@@ -368,12 +492,23 @@ impl UploadPolicy {
             target,
             duration,
             bytes,
+            init,
+            segment,
         } = self.in_flight.take()?;
         Some(match classify(outcome) {
             Class::Acknowledged => {
                 self.attempts = 0;
                 self.backoff_until = None;
                 match target {
+                    UploadTarget::Init => {
+                        if init.is_some_and(|init| {
+                            init.generation == self.init_generation
+                                && self.init_name.as_deref() == Some(init.name.as_str())
+                        }) {
+                            self.init_acked = true;
+                        }
+                        ResultEffect::Acknowledged { bytes }
+                    }
                     UploadTarget::Segment { sequence } => {
                         self.delivery.acknowledged(sequence, now);
                         if self
@@ -398,7 +533,15 @@ impl UploadPolicy {
                             {
                                 self.window.clear();
                             }
-                            self.window.push_back(AckedSegment { sequence, duration });
+                            let tag = segment.unwrap_or_else(|| SegmentTag {
+                                init_name: self.init_name.clone(),
+                                discontinuity_sequence: self.discontinuity_sequence,
+                            });
+                            self.window.push_back(AckedSegment {
+                                sequence,
+                                duration,
+                                tag,
+                            });
                             while self.window.len() > PLAYLIST_WINDOW {
                                 if let Some(left) = self.window.pop_front() {
                                     self.window_floor =
@@ -446,17 +589,67 @@ impl UploadPolicy {
     }
 
     fn segment_name(&self, sequence: u64) -> String {
-        format!("{}-{sequence}.ts", self.session)
+        match self.format {
+            HlsSegmentFormat::Ts => format!("{}-{sequence}.ts", self.session),
+            HlsSegmentFormat::Fmp4 => format!("{}-{sequence}.m4s", self.session),
+        }
+    }
+
+    fn segment_content_type(&self) -> &'static str {
+        match self.format {
+            HlsSegmentFormat::Ts => HLS_SEGMENT_CONTENT_TYPE,
+            HlsSegmentFormat::Fmp4 => HLS_FMP4_SEGMENT_CONTENT_TYPE,
+        }
+    }
+
+    fn init_file_name(&self) -> String {
+        if self.init_generation == 0 {
+            format!("{}-init.mp4", self.session)
+        } else {
+            format!("{}-init-{}.mp4", self.session, self.init_generation)
+        }
     }
 
     fn render_playlist(&self, end: bool) -> String {
         // Never empty here: an empty window sends no playlist.
         let first = self.window.front().map_or(0, |segment| segment.sequence);
+        let first_dsn = self
+            .window
+            .front()
+            .map_or(0, |segment| segment.tag.discontinuity_sequence);
+        let version = match self.format {
+            HlsSegmentFormat::Ts => 3,
+            HlsSegmentFormat::Fmp4 => 7,
+        };
         let mut playlist = format!(
-            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:{first}\n",
+            "#EXTM3U\n#EXT-X-VERSION:{version}\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:{first}\n",
             self.target_duration
         );
+        if first_dsn > 0 {
+            let _ = writeln!(playlist, "#EXT-X-DISCONTINUITY-SEQUENCE:{first_dsn}");
+        }
+        let mut previous_dsn = first_dsn;
+        let mut previous_map: Option<&str> = None;
+        if self.format == HlsSegmentFormat::Fmp4
+            && let Some(first_segment) = self.window.front()
+        {
+            let map = first_segment.tag.init_name.as_deref().unwrap_or("init.mp4");
+            let _ = writeln!(playlist, "#EXT-X-MAP:URI=\"{map}\"");
+            previous_map = Some(map);
+        }
         for segment in &self.window {
+            let dsn = segment.tag.discontinuity_sequence;
+            for _ in previous_dsn..dsn {
+                playlist.push_str("#EXT-X-DISCONTINUITY\n");
+            }
+            previous_dsn = dsn;
+            if self.format == HlsSegmentFormat::Fmp4 {
+                let map = segment.tag.init_name.as_deref().unwrap_or("init.mp4");
+                if previous_map != Some(map) {
+                    let _ = writeln!(playlist, "#EXT-X-MAP:URI=\"{map}\"");
+                    previous_map = Some(map);
+                }
+            }
             let _ = write!(
                 playlist,
                 "#EXTINF:{:.3},\n{}\n",
@@ -489,7 +682,7 @@ fn classify(outcome: UploadOutcome) -> Class {
 /// The status phase of an upload: which object failed.
 pub(crate) fn phase(target: &UploadTarget) -> &'static str {
     match target {
-        UploadTarget::Segment { .. } => "upload_segment",
+        UploadTarget::Init | UploadTarget::Segment { .. } => "upload_segment",
         UploadTarget::Playlist { .. } => "upload_playlist",
     }
 }
@@ -498,7 +691,7 @@ pub(crate) fn phase(target: &UploadTarget) -> &'static str {
 pub(crate) fn object_name(request: &UploadRequest) -> &str {
     match request.target {
         UploadTarget::Playlist { .. } => "playlist",
-        UploadTarget::Segment { .. } => &request.file_name,
+        UploadTarget::Init | UploadTarget::Segment { .. } => &request.file_name,
     }
 }
 

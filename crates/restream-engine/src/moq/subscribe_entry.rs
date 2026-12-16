@@ -330,7 +330,7 @@ pub fn run(config: SubscriberConfig) -> Result<SubscriberOutcome, SubscriberErro
             moq_net::ALPNS.join(", ")
         )));
     }
-    let ca = std::fs::read(&config.ca_pem).map_err(|error| {
+    let ca = restream_core::pem_limits::read_pem_file(&config.ca_pem).map_err(|error| {
         SubscriberError::Config(format!("read CA {}: {error}", config.ca_pem.display()))
     })?;
     let tls = tls::client_config(&[config.alpn.as_str()], Some(&ca), false)
@@ -793,6 +793,19 @@ mod tests {
         bad_pem.ca_pem = ca.clone();
         let rejected = run(bad_pem);
         let _ = std::fs::remove_file(&ca);
+        assert!(matches!(rejected, Err(SubscriberError::Config(_))));
+
+        let huge_ca =
+            std::env::temp_dir().join(format!("moq-subscriber-huge-ca-{}.pem", std::process::id()));
+        std::fs::write(
+            &huge_ca,
+            vec![b'x'; restream_core::pem_limits::MAX_PEM_BYTES + 1],
+        )
+        .expect("write oversized test CA");
+        let mut huge_pem = subscriber_config();
+        huge_pem.ca_pem = huge_ca.clone();
+        let rejected = run(huge_pem);
+        let _ = std::fs::remove_file(&huge_ca);
         assert!(matches!(rejected, Err(SubscriberError::Config(_))));
     }
 

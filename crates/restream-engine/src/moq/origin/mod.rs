@@ -1,12 +1,16 @@
 //! Restream as a MoQ origin: direct subscribers (native QUIC or browser
-//! WebTransport) on the ingest listener's thread.
+//! WebTransport) whose origin state, broadcast pumps and generation watchers
+//! live on the dedicated `moq-origin` OS/Compio thread.
 //!
-//! The listener accepts a connection and pauses the moq-lite handshake;
-//! [`Origin::admit`] checks the viewer token (an HMAC over the pipeline id
-//! and an expiry at most [`token::TOKEN_TTL`] ahead, see [`token`]) and
-//! takes a viewer slot (`moq.origin_max_viewers`); [`Origin::serve`] then
-//! completes the handshake publishing the pipeline's broadcast and drives
-//! the session until the viewer leaves.
+//! The ingest listener accepts a connection, pauses the moq-lite handshake and
+//! routes viewer tokens ([`OriginClient`]); [`OriginClient::admit`] checks the
+//! viewer token (an HMAC over the pipeline id and an expiry at most
+//! [`token::TOKEN_TTL`] ahead, see [`token`]) and takes a viewer slot
+//! (`moq.origin_max_viewers`); the listener then asks the origin thread for
+//! one generation attachment over its bounded command channel and completes the
+//! handshake publishing the pipeline's broadcast, driving the transport until
+//! the viewer leaves. The `!Send` moq-net origin, generations and pumps remain
+//! on the origin thread; the transport session stays on its own `!Send` owner.
 //!
 //! Each served pipeline has one *generation*: a broadcast (named by the
 //! pipeline id) on its own moq-net origin, fed from the pipeline's source
@@ -15,7 +19,7 @@
 //! audience. moq-net fans the frames out as shared `Bytes`, and the origin
 //! keeps about two GOPs ([`restream_moq::budget`]).
 //!
-//! A generation's track set is fixed. A watcher on the listener runtime
+//! A generation's track set is fixed. A watcher on the origin runtime
 //! re-resolves the pipeline's current track set when the ring's track
 //! metadata changes and on an absolute one-second deadline (a publication-heavy
 //! stream cannot push it back). Track presence is the ring's current track set;
@@ -28,6 +32,12 @@
 //! the next viewer to join. SRT PMT changes replace the ring's authoritative
 //! track metadata in the same session, so removals and reappearance also
 //! revalidate generations without a later viewer attach.
+
+mod owner;
+
+#[cfg(test)]
+pub(crate) use owner::live_origin_threads;
+pub(crate) use owner::{OriginClient, OriginRuntime, OriginSession};
 
 use restream_moq::token;
 
@@ -130,7 +140,8 @@ fn token_in<'a>(connect_query: Option<&'a str>, handshake_path: &'a str) -> Opti
     })
 }
 
-/// The process-wide viewer cap. Atomic so listener threads may share it.
+/// The process-wide viewer cap. Atomic so listener admission and the origin
+/// owner thread may share it.
 #[derive(Debug, Clone)]
 pub(crate) struct ViewerSlots {
     in_use: Arc<AtomicUsize>,
@@ -176,7 +187,6 @@ impl ViewerSlots {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn in_use(&self) -> usize {
         self.in_use.load(Ordering::Acquire)
     }
@@ -199,6 +209,135 @@ impl OriginGrant {
     #[cfg(test)]
     pub(crate) fn pipeline_id(&self) -> &str {
         &self.pipeline_id
+    }
+}
+
+/// Token verification and the process-wide viewer slot, shareable with the
+/// transport thread. The deduplicated cap stays the same `ViewerSlots`
+/// instance the origin thread owns.
+#[derive(Debug, Clone)]
+pub(crate) struct OriginAdmission {
+    slots: ViewerSlots,
+}
+
+impl OriginAdmission {
+    pub(crate) fn from_slots(slots: ViewerSlots) -> Self {
+        Self { slots }
+    }
+
+    /// Verify the viewer's token and take a viewer slot.
+    pub(crate) fn admit(
+        &self,
+        accepted: &Accepted,
+        token: Option<&str>,
+    ) -> Result<OriginGrant, Reject> {
+        admit_with(&self.slots, accepted, token)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slots_in_use(&self) -> usize {
+        self.slots.in_use()
+    }
+}
+
+fn admit_with(
+    slots: &ViewerSlots,
+    accepted: &Accepted,
+    token: Option<&str>,
+) -> Result<OriginGrant, Reject> {
+    let grant = admit_token_with(slots, token, unix_now())?;
+    tracing::debug!(pipeline_id = grant.pipeline_id.as_str(), mode = ?accepted.mode, "MoQ viewer admitted");
+    Ok(grant)
+}
+
+fn admit_token_with(
+    slots: &ViewerSlots,
+    token: Option<&str>,
+    now_secs: u64,
+) -> Result<OriginGrant, Reject> {
+    let token = token.ok_or(Reject::MissingToken)?;
+    let pipeline_id =
+        token::verify(token::process_key(), token, now_secs).map_err(Reject::Token)?;
+    let slot = slots.try_acquire().ok_or(Reject::Full {
+        max_viewers: slots.max,
+    })?;
+    Ok(OriginGrant {
+        pipeline_id,
+        _slot: slot,
+    })
+}
+
+/// Live viewer count and last-viewer retirement flag of one served
+/// generation, packed in one atomic so a concurrent attach either joins a
+/// generation that is not retiring or sees the retirement and installs a
+/// fresh generation. The origin thread installs it; a viewer session's drop
+/// on the transport thread releases the count. The last viewer leaving sets
+/// the retire bit; the origin owner coalesces that signal through a one-slot
+/// wake and closes/removes the generation.
+#[derive(Debug)]
+struct ViewerCount {
+    state: AtomicUsize,
+}
+
+const VIEWER_RETIRED: usize = usize::MAX ^ (usize::MAX >> 1);
+const VIEWER_COUNT_MASK: usize = usize::MAX >> 1;
+
+impl ViewerCount {
+    fn new(viewers: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: AtomicUsize::new(viewers & VIEWER_COUNT_MASK),
+        })
+    }
+
+    #[cfg(test)]
+    fn get(&self) -> usize {
+        self.state.load(Ordering::Acquire) & VIEWER_COUNT_MASK
+    }
+
+    /// Join this generation unless its last viewer has already retired it.
+    fn try_join(&self) -> bool {
+        let mut state = self.state.load(Ordering::Acquire);
+        loop {
+            if state & VIEWER_RETIRED != 0 {
+                return false;
+            }
+            let next = state + 1;
+            debug_assert!(next & VIEWER_COUNT_MASK != 0, "viewer count overflow");
+            match self
+                .state
+                .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(actual) => state = actual,
+            }
+        }
+    }
+
+    /// Release one viewer; returns whether it was the last, marking the
+    /// generation for retirement.
+    fn leave(&self) -> bool {
+        let mut state = self.state.load(Ordering::Acquire);
+        loop {
+            let count = state & VIEWER_COUNT_MASK;
+            debug_assert!(count > 0, "viewer count underflow");
+            let remaining = count.saturating_sub(1);
+            let next = if remaining == 0 {
+                VIEWER_RETIRED
+            } else {
+                remaining | (state & VIEWER_RETIRED)
+            };
+            match self
+                .state
+                .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return remaining == 0,
+                Err(actual) => state = actual,
+            }
+        }
+    }
+
+    fn take_retire(&self) -> bool {
+        self.state.fetch_and(VIEWER_COUNT_MASK, Ordering::AcqRel) & VIEWER_RETIRED != 0
     }
 }
 
@@ -254,7 +393,7 @@ impl TrackSet {
 /// new generation; viewers stay on theirs and are closed with it.
 struct Served {
     origin: origin::Producer,
-    viewers: Cell<usize>,
+    viewers: Arc<ViewerCount>,
     generation: u64,
     track_set: TrackSet,
     /// Wakes every viewer of this generation when it closes.
@@ -306,46 +445,47 @@ pub(crate) struct Origin {
     attach_locks: restream_sync::keyed_lock::KeyedLock,
     /// Generation numbers handed out, never reused.
     generations: Cell<u64>,
+    /// Set once the owner thread begins shutdown; attach tasks then refuse
+    /// instead of installing a generation after the drain started.
+    closed: Cell<bool>,
 }
 
 impl Origin {
+    #[cfg(test)]
     pub(crate) fn new(engine: Arc<MediaEngine>, max_viewers: usize) -> Rc<Self> {
+        Self::with_slots(engine, ViewerSlots::new(max_viewers))
+    }
+
+    fn with_slots(engine: Arc<MediaEngine>, slots: ViewerSlots) -> Rc<Self> {
         Rc::new(Self {
             engine,
-            slots: ViewerSlots::new(max_viewers),
+            slots,
             served: RefCell::default(),
             attach_locks: restream_sync::keyed_lock::KeyedLock::new(),
             generations: Cell::new(0),
+            closed: Cell::new(false),
         })
     }
 
     /// Verify the viewer's token and take a viewer slot.
+    #[cfg(test)]
     pub(crate) fn admit(
         &self,
         accepted: &Accepted,
         token: Option<&str>,
     ) -> Result<OriginGrant, Reject> {
-        let grant = self.admit_token(token, unix_now())?;
-        tracing::debug!(pipeline_id = grant.pipeline_id.as_str(), mode = ?accepted.mode, "MoQ viewer admitted");
-        Ok(grant)
+        admit_with(&self.slots, accepted, token)
     }
 
+    #[cfg(test)]
     fn admit_token(&self, token: Option<&str>, now_secs: u64) -> Result<OriginGrant, Reject> {
-        let token = token.ok_or(Reject::MissingToken)?;
-        let pipeline_id =
-            token::verify(token::process_key(), token, now_secs).map_err(Reject::Token)?;
-        let slot = self.slots.try_acquire().ok_or(Reject::Full {
-            max_viewers: self.slots.max,
-        })?;
-        Ok(OriginGrant {
-            pipeline_id,
-            _slot: slot,
-        })
+        admit_token_with(&self.slots, token, now_secs)
     }
 
     /// Complete the handshake publishing the grant's pipeline and drive the
     /// session until the viewer leaves. Never panics on peer input; every
     /// end is logged.
+    #[cfg(test)]
     pub(crate) async fn serve<S: moq_net::transport::poll::Session>(
         self: Rc<Self>,
         grant: OriginGrant,
@@ -360,6 +500,9 @@ impl Origin {
                 return;
             }
         };
+        let publisher: origin::Consumer = served.origin.consume();
+        let generation = served.generation;
+        let closed = served.closed.clone();
         // Detaches on every exit, including cancellation at shutdown, from
         // this generation only.
         let _viewer = Viewer {
@@ -367,38 +510,7 @@ impl Origin {
             pipeline_id: pipeline_id.clone(),
             served: served.clone(),
         };
-        let Some(accepted) = Self::await_handshake(
-            handshake.with_publisher(&served.origin).ok(),
-            &served.closed,
-        )
-        .await
-        else {
-            log_closed_during_handshake(&pipeline_id, served.generation);
-            drop(grant);
-            return;
-        };
-        let (_session, driver) = match accepted {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                log_viewer_handshake_failed(&pipeline_id, &error);
-                return;
-            }
-        };
-        // A replaced generation closes its viewers; a viewer leaving first
-        // is the ordinary end.
-        let error = {
-            let driver = pin!(transport::run_driver(driver));
-            let closed = pin!(served.closed.cancelled());
-            match select(driver, closed).await {
-                Either::Left((error, _)) => error,
-                Either::Right(((), _driver)) => {
-                    log_generation_closed(&pipeline_id, served.generation);
-                    drop(grant);
-                    return;
-                }
-            }
-        };
-        log_viewer_left(&pipeline_id, &error);
+        serve_generation(&pipeline_id, generation, publisher, closed, handshake).await;
         drop(grant);
     }
 
@@ -430,9 +542,18 @@ impl Origin {
     )]
     async fn attach(self: Rc<Self>, pipeline_id: &str) -> Result<Rc<Served>, String> {
         let _guard = self.attach_locks.lock(pipeline_id).await;
+        if self.closed.get() {
+            return Err("MoQ origin is shutting down".to_string());
+        }
+        self.retire_pipeline(pipeline_id);
         let (ring, startup) = resolve_pipeline(&self.engine, pipeline_id)
             .await
             .ok_or("no such pipeline")?;
+        if self.closed.get() {
+            return Err("MoQ origin is shutting down".to_string());
+        }
+        // A viewer may have left while the resolution waited.
+        self.retire_pipeline(pipeline_id);
         let track_set = TrackSet::of(&startup);
         let current = self.served.borrow().get(pipeline_id).cloned();
         if track_set.is_empty() {
@@ -446,8 +567,8 @@ impl Origin {
         if let Some(current) = current
             && current.track_set == track_set
             && !current.is_closed()
+            && current.viewers.try_join()
         {
-            current.viewers.set(current.viewers.get() + 1);
             return Ok(current);
         }
         self.install(pipeline_id, ring, &startup, track_set, 1)
@@ -462,6 +583,10 @@ impl Origin {
     )]
     async fn revalidate(self: Rc<Self>, pipeline_id: &str, generation: u64) {
         let _guard = self.attach_locks.lock(pipeline_id).await;
+        if self.closed.get() {
+            return;
+        }
+        self.retire_pipeline(pipeline_id);
         let Some(current) = self.served.borrow().get(pipeline_id).cloned() else {
             return;
         };
@@ -475,6 +600,16 @@ impl Origin {
             }
             return;
         };
+        if self.closed.get() {
+            return;
+        }
+        self.retire_pipeline(pipeline_id);
+        let Some(current) = self.served.borrow().get(pipeline_id).cloned() else {
+            return;
+        };
+        if current.generation != generation || current.is_closed() {
+            return;
+        }
         let track_set = TrackSet::of(&startup);
         if track_set.is_empty() {
             if self.served.borrow_mut().remove(pipeline_id).is_some() {
@@ -536,6 +671,78 @@ impl Origin {
         Ok(served)
     }
 
+    /// Close and remove the current generation when its last viewer left.
+    fn retire_pipeline(&self, pipeline_id: &str) {
+        let old = {
+            let mut served = self.served.borrow_mut();
+            served
+                .get(pipeline_id)
+                .is_some_and(|served| served.viewers.take_retire())
+                .then(|| served.remove(pipeline_id))
+                .flatten()
+        };
+        if let Some(old) = old {
+            old.close();
+        }
+    }
+
+    /// Process every coalesced last-viewer signal in one pass over the served
+    /// generations. Called on the origin thread before commands and on each
+    /// wake; a pending flag is never lost because the last viewer sets it
+    /// before waking the shared one-slot channel.
+    fn retire_pending(&self) {
+        let retired: Vec<Rc<Served>> = self
+            .served
+            .borrow_mut()
+            .extract_if(|_, served| served.viewers.take_retire())
+            .map(|(_, served)| served)
+            .collect();
+        for old in retired {
+            old.close();
+        }
+    }
+
+    /// Begin owner shutdown: no further attach may install a generation;
+    /// existing generations close so their viewer sessions end, and the
+    /// owner drains their slots before returning.
+    fn begin_shutdown(&self) {
+        self.closed.set(true);
+        let served: Vec<Rc<Served>> = self
+            .served
+            .borrow_mut()
+            .drain()
+            .map(|(_, served)| served)
+            .collect();
+        for served in served {
+            served.close();
+        }
+    }
+
+    fn viewer_slots_in_use(&self) -> usize {
+        self.slots.in_use()
+    }
+
+    /// Attach one viewer session to the current generation, producing the
+    /// Send handle the transport thread uses to complete its handshake.
+    async fn attach_session(
+        self: Rc<Self>,
+        pipeline_id: &str,
+        wake: flume::Sender<()>,
+    ) -> Result<OriginSession, String> {
+        #[cfg(test)]
+        if pipeline_id == INJECTED_PANIC_ATTACH_PIPELINE {
+            std::panic::resume_unwind(Box::new("injected MoQ origin attach panic"));
+        }
+        let served = self.attach(pipeline_id).await?;
+        Ok(OriginSession::new(
+            served.generation,
+            served.origin.consume(),
+            served.closed.clone(),
+            served.viewers.clone(),
+            wake,
+        ))
+    }
+
     #[cfg(test)]
     pub(crate) fn viewers(&self, pipeline_id: &str) -> usize {
         self.served
@@ -556,6 +763,55 @@ impl Origin {
     pub(crate) fn slots_in_use(&self) -> usize {
         self.slots.in_use()
     }
+}
+
+/// A pipeline whose token admits and whose attach panics inside the origin's
+/// per-attach fault boundary.
+#[cfg(test)]
+pub(crate) const INJECTED_PANIC_ATTACH_PIPELINE: &str = "pipe-origin-attach-panic";
+
+/// A pipeline whose attach command panics the origin actor loop, outside the
+/// per-attach boundary, so the thread-entry boundary ends the origin owner.
+#[cfg(test)]
+pub(crate) const INJECTED_PANIC_OWNER_PIPELINE: &str = "pipe-origin-owner-panic";
+
+/// Complete the paused handshake publishing `publisher`'s broadcast and drive
+/// the viewer session until it leaves or `closed` cancels. Shared by the
+/// direct origin and the cross-thread [`OriginClient`] path.
+async fn serve_generation<S: moq_net::transport::poll::Session>(
+    pipeline_id: &str,
+    generation: u64,
+    publisher: origin::Consumer,
+    closed: CancellationToken,
+    handshake: Handshake<S>,
+) {
+    let Some(accepted) =
+        Origin::await_handshake(handshake.with_publisher(publisher).ok(), &closed).await
+    else {
+        log_closed_during_handshake(pipeline_id, generation);
+        return;
+    };
+    let (_session, driver) = match accepted {
+        Ok(accepted) => accepted,
+        Err(error) => {
+            log_viewer_handshake_failed(pipeline_id, &error);
+            return;
+        }
+    };
+    // A replaced generation closes its viewers; a viewer leaving first
+    // is the ordinary end.
+    let error = {
+        let driver = pin!(transport::run_driver(driver));
+        let closed = pin!(closed.cancelled());
+        match select(driver, closed).await {
+            Either::Left((error, _)) => error,
+            Either::Right(((), _driver)) => {
+                log_generation_closed(pipeline_id, generation);
+                return;
+            }
+        }
+    };
+    log_viewer_left(pipeline_id, &error);
 }
 
 #[cold]
@@ -667,23 +923,23 @@ async fn total_media_loss(engine: &MediaEngine, pipeline_id: &str) -> bool {
 }
 
 /// A viewer attached to one served generation; detaches from it on drop.
+#[cfg(test)]
 struct Viewer {
     origin: Rc<Origin>,
     pipeline_id: String,
     served: Rc<Served>,
 }
 
+#[cfg(test)]
 impl Drop for Viewer {
     fn drop(&mut self) {
-        let remaining = self.served.viewers.get().saturating_sub(1);
-        self.served.viewers.set(remaining);
-        if remaining == 0 {
+        if self.served.viewers.leave() {
             let mut served = self.origin.served.borrow_mut();
             let current = served
                 .get(&self.pipeline_id)
                 .is_some_and(|current| Rc::ptr_eq(current, &self.served));
-            if current {
-                served.remove(&self.pipeline_id);
+            if current && let Some(old) = served.remove(&self.pipeline_id) {
+                old.close();
             }
         }
     }
@@ -753,7 +1009,7 @@ fn start(
     monitor.detach();
     Ok(Served {
         origin: origin_producer,
-        viewers: Cell::new(viewers),
+        viewers: ViewerCount::new(viewers),
         generation,
         track_set,
         closed,
@@ -794,7 +1050,7 @@ impl MediaShape {
     }
 }
 
-/// Watch a generation's track identity on the listener runtime. Ring
+/// Watch a generation's track identity on the origin runtime. Ring
 /// metadata wakes and a bounded interval both end in the same re-resolution;
 /// the ring's own publications and metadata changes wake it, and the interval
 /// catches a media loss only the engine knows (for example a publisher

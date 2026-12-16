@@ -116,7 +116,7 @@ impl MediaEngine {
     pub fn running_os_thread_count(&self) -> u64 {
         restream_sync::lock::lock(&self.runtime.os_threads)
             .iter()
-            .filter(|thread| !thread.is_finished())
+            .filter(|thread| thread.is_running())
             .count() as u64
     }
 
@@ -127,9 +127,29 @@ impl MediaEngine {
     /// Register an OS thread JoinHandle so it can be joined at shutdown.
     /// Already-finished handles are pruned opportunistically.
     pub fn register_os_thread(&self, handle: std::thread::JoinHandle<()>) {
+        let _ = self.register_os_thread_handle(handle);
+    }
+
+    /// Register an OS thread and return its joinable entry so a listener can
+    /// take and join it before returning; engine shutdown still drains any
+    /// entry the listener has not taken yet.
+    pub(crate) fn register_os_thread_handle(
+        &self,
+        handle: std::thread::JoinHandle<()>,
+    ) -> Arc<crate::engine_registries::RegisteredOsThread> {
+        let registered = Arc::new(crate::engine_registries::RegisteredOsThread::new(handle));
         let mut guards = restream_sync::lock::lock(&self.runtime.os_threads);
-        guards.retain(|thread| !thread.is_finished());
-        guards.push(handle);
+        guards.retain(|thread| thread.is_running());
+        guards.push(registered.clone());
+        registered
+    }
+
+    pub(crate) fn remove_os_thread(
+        &self,
+        registered: &Arc<crate::engine_registries::RegisteredOsThread>,
+    ) {
+        let mut guards = restream_sync::lock::lock(&self.runtime.os_threads);
+        guards.retain(|thread| !Arc::ptr_eq(thread, registered));
     }
 
     pub fn register_listener_shutdown(&self, shutdown: impl Fn() + Send + Sync + 'static) {
@@ -147,8 +167,12 @@ impl MediaEngine {
 
     /// Drain all registered OS thread handles for joining at shutdown.
     pub fn drain_os_thread_handles(&self) -> Vec<std::thread::JoinHandle<()>> {
-        restream_sync::lock::lock(&self.runtime.os_threads)
+        let registered: Vec<_> = restream_sync::lock::lock(&self.runtime.os_threads)
             .drain(..)
+            .collect();
+        registered
+            .into_iter()
+            .filter_map(|thread| thread.take_handle())
             .collect()
     }
 

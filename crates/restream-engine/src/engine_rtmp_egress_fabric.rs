@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use crate::egress::backends::compio_tcp::CompioTcpPoller;
 use crate::egress::backends::rtmp::RtmpPublishStartup;
 use crate::egress::backends::rtmp_shard::RtmpShardBackend;
@@ -18,6 +16,7 @@ use crate::egress::runtime::{
 #[cfg(test)]
 use crate::egress::shard::EgressShardSnapshot;
 use crate::egress::shard::{EgressShardConfig, EgressShardGroupError};
+use crate::egress::tls::TrustRootHandle;
 use crate::engine::MediaEngine;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -68,10 +67,10 @@ impl MediaEngine {
         let candidate = tokio::task::spawn_blocking(move || {
             let config = &engine_config.egress_fabric;
             let startup_source = SharedRtmpPublishStartupSource::new();
-            let rtmps_client_config = crate::egress::tls::resolve_client_config(
+            let rtmps_client_config = crate::egress::tls::resolve_trust_roots(
                 engine_config.rtmps_extra_trust_roots_pem_path.as_deref(),
             )
-            .map_err(RtmpFabricEnsureError::TrustRoots)?;
+            .map_err(|error| RtmpFabricEnsureError::TrustRoots(error.to_string()))?;
             let group = spawn_rtmp_fabric_shard_group(
                 std::num::NonZeroU32::MIN,
                 EgressShardConfig::from_fabric(config),
@@ -157,6 +156,10 @@ impl MediaEngine {
         feed_id: &FeedId,
         command: EgressCommand,
     ) -> Result<ManagerCommandOutcome, RtmpFabricDispatchError> {
+        if matches!(command, EgressCommand::Add(_) | EgressCommand::Update(_)) {
+            Self::refresh_rtmp_trust_roots(self.config.rtmps_extra_trust_roots_pem_path.as_deref())
+                .await;
+        }
         let (runtime, source, rescale_inputs) = {
             let registry = self.fabric.rtmp.lock().await;
             let runtime = registry.runtimes.get(feed_id).cloned().ok_or_else(|| {
@@ -227,6 +230,8 @@ impl MediaEngine {
     }
 
     pub async fn resize_rtmp_fabrics(&self) {
+        Self::refresh_rtmp_trust_roots(self.config.rtmps_extra_trust_roots_pem_path.as_deref())
+            .await;
         let inputs: Vec<_> = {
             let registry = self.fabric.rtmp.lock().await;
             registry
@@ -261,13 +266,30 @@ impl MediaEngine {
         }
     }
 
+    /// Reads a configured PEM path on the blocking pool so live shards' shared
+    /// handles observe a valid file change before their next new TLS
+    /// connection. Never runs on a shard thread; an unreadable update keeps
+    /// the last-known-good roots inside the shared cache.
+    async fn refresh_rtmp_trust_roots(path: Option<&str>) {
+        let Some(path) = path else { return };
+        if let Err(error) = crate::egress::tls::resolve_trust_roots_async(Some(path)).await
+            && !error.already_warned()
+        {
+            tracing::warn!(
+                path,
+                error = %error,
+                "rtmp fabric TLS extra trust roots refresh failed"
+            );
+        }
+    }
+
     fn rescale_rtmp_fabric(
         engine_config: &crate::config::EngineConfig,
         feed_id: &FeedId,
         runtime: &mut EgressFabricRuntime,
         (startup_source, (feed, rtmps_client_config)): (
             SharedRtmpPublishStartupSource,
-            (RingFeed, Arc<rustls::ClientConfig>),
+            (RingFeed, TrustRootHandle),
         ),
         reason: crate::egress::runtime::ResizeReason,
     ) {

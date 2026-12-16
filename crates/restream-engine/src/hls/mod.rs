@@ -1,7 +1,7 @@
-//! In-memory HLS segmenter — muxes to MPEG-TS via in-house `TsMuxer`, splits on
-//! keyframe boundaries, and stores segments in [`HlsStore`]. No disk I/O, no
-//! FFmpeg, no OS threads on the hot path. Segments are served from memory by
-//! the Axum API.
+//! In-memory HLS segmenter — muxes H.264 to MPEG-TS via in-house `TsMuxer` (or
+//! HEVC to fMP4 through `hls/fmp4`), splits on keyframe boundaries, and stores
+//! segments in [`HlsStore`]. No disk I/O, no FFmpeg, no OS threads on the hot
+//! path. Segments are served from memory by the Axum API.
 //!
 //! # Window
 //!
@@ -10,13 +10,14 @@
 //! for the evicted index. `EXT-X-TARGETDURATION` starts at 6s
 //! (`TARGET_DURATION_SECS`) and rises to the **ceiling of** the largest segment
 //! duration observed since create/clear (a 7.2s segment yields
-//! `EXT-X-TARGETDURATION:8`); eviction does not recompute it. fMP4 preview
+//! `EXT-X-TARGETDURATION:8`); eviction does not recompute it. HEVC upload
+//! segments share this store with their init segment, while fMP4 preview
 //! storage is a separate retention policy: see `hls/fmp4`.
 //!
 //! # Segment Lifecycle
 //!
 //! ```text
-//! RingBuffer → TsMuxer (inline) → segment accumulator → HlsStore
+//! RingBuffer → TsMuxer (H.264) or fMP4 renditions (HEVC) → HlsStore
 //! ```
 
 #[forbid(unsafe_code)]
@@ -35,7 +36,10 @@ use restream_core::metadata::VideoMeta;
 use restream_domain::domain::stage::StageKey;
 
 pub(crate) use segmenter::start_hls_segmenter;
-pub use store::{HlsPublished, HlsSegmentSnapshot, HlsSegmentVariant, HlsStore, HlsStoreSnapshot};
+pub use store::{
+    HlsPublished, HlsSegmentFormat, HlsSegmentSnapshot, HlsSegmentVariant, HlsStore,
+    HlsStoreSnapshot,
+};
 
 const MIN_SEGMENT_SECS: f64 = 1.0;
 const SEGMENT_CAPACITY: usize = 8 * 1024 * 1024;

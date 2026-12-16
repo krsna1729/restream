@@ -262,7 +262,7 @@ where
         match TlsTcpConnection::tls_with_config(
             stream,
             &parts.host,
-            self.rtmps_client_config.clone(),
+            self.rtmps_client_config.client_config(),
             &super::super::rtmp::RTMPS_TLS_COUNTERS,
         ) {
             Ok(stream) => Ok(stream),

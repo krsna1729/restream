@@ -84,7 +84,7 @@ The default layout lives under `.restream/`: `data/` holds only SQLite state,
 | `RESTREAM_FLIGHT_HISTORY_HOURS` | `24` | hours, 0 to 168 | How far back Stability Lab replays reach: every 10 s each pipeline's flight-recorder sample is kept in SQLite this long. 0 keeps only the last 10 minutes, in memory |
 | `RESTREAM_PUBLIC_URL` | unset | URL | The dashboard's public address; alert notifications link back to it. Unset: no links |
 | `RESTREAM_PUSH_SUBJECT` | `mailto:restream@localhost` | `mailto:` or `https:` URL | The contact in Web Push VAPID tokens; push services may use it to reach the operator. Anything else falls back to the default |
-| `RESTREAM_RTMPS_EXTRA_TRUST_ROOTS_PEM` | unset | PEM file path | Extra CA certificates added to public WebPKI roots for RTMPS and HTTPS HLS PUT outputs |
+| `RESTREAM_RTMPS_EXTRA_TRUST_ROOTS_PEM` | unset | PEM file path | Extra CA certificates added to public WebPKI roots for RTMPS and HTTPS HLS PUT outputs; reloaded on content change, with bad/missing updates keeping last-known-good roots |
 | `RESTREAM_SRT_PASSPHRASE` | unset (plaintext) | String | SRT encryption passphrase |
 | `RESTREAM_SRT_PBKEYLEN` | `32` | Key length in bytes | SRT key length used with the passphrase |
 
@@ -92,6 +92,24 @@ Each SRT source (an IPv4 address, or an IPv6 /64) derives at most 8 keys per
 second. Many encrypted encoders behind one NAT address therefore reconnect a
 few seconds apart; a held handshake is counted in
 `ingressOwner.keyDerivationDrops`.
+
+TLS certificate loaders share one bound: a certificate chain may contain at
+most 16 certificates, a CA trust-root bundle at most 512, each certificate at
+most 64 KiB DER, and one PEM file or input at most 2 MiB. Oversized input is
+rejected rather than truncated; it fails the MoQ listener start, egress output
+start, or HTTP client construction.
+
+`RESTREAM_RTMPS_EXTRA_TRUST_ROOTS_PEM` is cached per path by the shared egress
+TLS cache, read off Tokio worker and shard threads, and reloaded when the file
+content changes (SHA-256 fingerprint, not mtime alone). A new HLS upload or a
+new RTMPS/HTTPS HLS PUT TLS connection uses the updated roots without a
+process restart; an already-open connection keeps its handshake. A corrupt or
+missing replacement keeps the last-known-good extra roots and logs a warning
+rather than silently dropping them. A bad path at initial construction also
+logs one warning and still fails egress output validation; the Tokio HLS
+uploader falls back to the unchanged public roots. Repeated refreshes of the
+same bad path keep returning the error without re-warning per upload or
+housekeeping cycle.
 
 ### RTMP ingest and egress
 
@@ -163,8 +181,8 @@ MoQ ingest is off unless `RESTREAM_MOQ_INGEST_LISTEN` is set. Source:
 | Variable | Default | Range / values | Effect |
 |---|---|---|---|
 | `RESTREAM_MOQ_INGEST_LISTEN` | unset (off) | `IP:port`, non-zero port, e.g. `0.0.0.0:4443` | UDP address of the QUIC endpoint. Blank counts as unset |
-| `RESTREAM_MOQ_TLS_CERT` | unset | PEM file path | Certificate chain; required when listening |
-| `RESTREAM_MOQ_TLS_KEY` | unset | PEM file path | Private key; required when listening |
+| `RESTREAM_MOQ_TLS_CERT` | unset | PEM file path | Certificate chain (at most 16 certificates, 64 KiB DER each, 2 MiB PEM); required when listening |
+| `RESTREAM_MOQ_TLS_KEY` | unset | PEM file path | Private key (at most 2 MiB PEM); required when listening |
 | `RESTREAM_MOQ_MAX_CONNECTIONS` | `64` | `1..=4096` | Concurrent handshakes plus publishers. An admitted viewer leaves this count |
 | `RESTREAM_MOQ_ORIGIN_MAX_VIEWERS` | `64` | `1..=4096` | Concurrent direct viewers across all pipelines |
 | `RESTREAM_MOQ_MAX_CONNECTIONS_PER_IP` | `16` | `1..=4096` | Connections one client (an IPv4 address or an IPv6 /64) holds at once, whether handshaking, publishing or viewing; past it its next connection is refused, so one client cannot take every slot of either cap |
@@ -194,7 +212,9 @@ resolution and reads run on the blocking pool, not Tokio workers or Compio
 owners. Missing/empty configuration denies custom CA reads, including with
 `insecure=1`; there is no arbitrary-path fallback. A rejected or unreadable CA
 fails the output start with a bounded reason, without returning file contents
-or OS path errors. Without `ca=`, the bundled public roots remain in use;
+or OS path errors. Every certificate in a `ca` bundle must be usable: a
+malformed or non-anchor certificate rejects the whole bundle rather than
+being silently ignored. Without `ca=`, the bundled public roots remain in use;
 `insecure=1` still skips chain/name checks but verifies handshake signatures.
 
 ### Outputs and reconciler

@@ -132,13 +132,32 @@ impl From<Arc<AppConfig>> for AppStateRuntimeConfig {
             secure_session_cookies: config.secure_session_cookies,
             public_url: config.public_url.clone(),
             push_subject: config.push_subject.clone(),
-            moq_certificate_sha256: config
-                .engine
-                .moq_ingest
-                .config()
-                .and_then(|moq| std::fs::read(&moq.tls_cert_path).ok())
-                .and_then(|pem| restream_moq::tls::leaf_sha256_hex(&pem)),
+            moq_certificate_sha256: moq_certificate_sha256(&config.engine.moq_ingest),
             config,
+        }
+    }
+}
+
+fn moq_certificate_sha256(setting: &restream_engine::config::MoqIngestSetting) -> Option<String> {
+    let moq = setting.config()?;
+    match restream_core::pem_limits::read_pem_file(std::path::Path::new(&moq.tls_cert_path)) {
+        Ok(pem) => match restream_moq::tls::leaf_sha256_hex(&pem) {
+            Some(sha256) => Some(sha256),
+            None => {
+                warn!(
+                    path = %moq.tls_cert_path,
+                    "MoQ TLS certificate has no valid leaf; browser certificate pinning disabled"
+                );
+                None
+            }
+        },
+        Err(error) => {
+            warn!(
+                path = %moq.tls_cert_path,
+                error = %error,
+                "MoQ TLS certificate read failed; browser certificate pinning disabled"
+            );
+            None
         }
     }
 }
@@ -709,6 +728,53 @@ mod runtime_config_tests {
         assert!(secure_cookie.contains("; Secure"));
         assert!(cleared_cookie.contains("; Secure"));
         assert!(cleared_cookie.contains("Max-Age=0"));
+    }
+
+    fn runtime_config_with_moq_cert(path: &std::path::Path) -> AppStateRuntimeConfig {
+        let mut config = AppConfig::default();
+        config.engine.moq_ingest = restream_engine::config::MoqIngestSetting::parse(
+            Some("0.0.0.0:4443"),
+            Some(path.to_str().unwrap()),
+            Some(path.to_str().unwrap()),
+            None,
+            None,
+            None,
+        );
+        AppStateRuntimeConfig::from(Arc::new(config))
+    }
+
+    #[test]
+    fn moq_certificate_pin_reads_with_pem_bounds_and_reports_bad_files() {
+        let fixture = restream_engine::test_fixtures::checked_in_fixture(
+            "test/fixtures/tls/mediamtx-rtmps-cert.pem",
+        )
+        .unwrap();
+        let valid = runtime_config_with_moq_cert(&fixture);
+        assert!(
+            valid
+                .moq_certificate_sha256
+                .as_deref()
+                .is_some_and(|digest| digest.len() == 64),
+            "a valid fixture certificate must still produce a leaf pin"
+        );
+
+        let oversized_path = std::env::temp_dir().join(format!(
+            "restream-moq-oversized-cert-{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(
+            &oversized_path,
+            vec![b'x'; restream_core::pem_limits::MAX_PEM_BYTES + 1],
+        )
+        .unwrap();
+        let oversized = runtime_config_with_moq_cert(&oversized_path);
+        let _ = std::fs::remove_file(&oversized_path);
+        assert!(oversized.moq_certificate_sha256.is_none());
+
+        let missing = runtime_config_with_moq_cert(std::path::Path::new(
+            "/nonexistent/restream-moq-cert.pem",
+        ));
+        assert!(missing.moq_certificate_sha256.is_none());
     }
 }
 

@@ -831,7 +831,7 @@ async fn feed_wake_delivers_media_after_idle_when_factory_start_is_delayed() {
         4,
         delayed_budget,
         4096,
-        crate::egress::tls::resolve_client_config(None).unwrap(),
+        crate::egress::tls::resolve_trust_roots(None).unwrap(),
         startup_source.clone(),
         |_| feed.clone_reader(),
     )
@@ -984,4 +984,131 @@ fn a_removed_leafs_late_event_does_not_reach_the_slots_next_output() {
         !taken,
         "an event for the removed leaf was taken as the new leaf's readiness"
     );
+}
+
+static NEXT_RTMP_TLS_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A TLS acceptor for 127.0.0.1: completes the Rustls handshake and marks the
+/// origin once the client sends its first RTMP handshake bytes over HTTPS.
+/// The RTMP handshake itself is left unanswered so the output stays open
+/// while a sibling output connects on the same shard.
+fn rtmp_tls_accepting_origin() -> (u16, Vec<u8>, Arc<std::sync::atomic::AtomicUsize>) {
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let cert_pem = certified.cert.pem().into_bytes();
+    let server_config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certified.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
+        )
+        .unwrap(),
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepted_for_accept = accepted.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let server_config = server_config.clone();
+            let accepted = accepted_for_accept.clone();
+            std::thread::spawn(move || {
+                let Ok(connection) = rustls::ServerConnection::new(server_config) else {
+                    return;
+                };
+                let mut stream = rustls::StreamOwned::new(connection, stream);
+                let mut buffer = [0u8; 4096];
+                loop {
+                    match std::io::Read::read(&mut stream, &mut buffer) {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            accepted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (port, cert_pem, accepted)
+}
+
+#[test]
+fn rtmp_shard_uses_reloaded_roots_for_new_tls_connections() {
+    use rustls::{CipherSuite, ProtocolVersion};
+    if ![
+        CipherSuite::TLS13_AES_128_GCM_SHA256,
+        CipherSuite::TLS13_AES_256_GCM_SHA384,
+    ]
+    .into_iter()
+    .any(|suite| crate::egress::tls::ktls::supports(ProtocolVersion::TLSv1_3, suite))
+    {
+        return;
+    }
+    let (port_a, pem_a, accepted_a) = rtmp_tls_accepting_origin();
+    let (port_b, pem_b, accepted_b) = rtmp_tls_accepting_origin();
+    let path = std::env::temp_dir().join(format!(
+        "restream-rtmp-tls-reload-{}-{}.pem",
+        std::process::id(),
+        NEXT_RTMP_TLS_FILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&path, &pem_a).unwrap();
+    let handle = crate::egress::tls::resolve_trust_roots(Some(path.to_str().unwrap())).unwrap();
+    let mut backend = RtmpShardBackend::with_runtime_components(
+        CompioTcpPoller::new(4).unwrap(),
+        feed(),
+        budget(),
+        4096,
+        handle,
+        None,
+        EmptyRtmpPublishStartupSource,
+    );
+    let add = |backend: &mut RtmpShardBackend<CompioTcpPoller, EmptyRtmpPublishStartupSource>,
+               id: &str,
+               port: u16| {
+        let output_id = OutputId::new(id);
+        backend.on_command(EgressCommand::Add(output_spec(
+            id,
+            &format!("rtmps://127.0.0.1:{port}/live/key"),
+            1,
+        )));
+        assert!(backend.complete_pending_connect(
+            &output_id,
+            1,
+            format!("127.0.0.1:{port}").parse().unwrap()
+        ));
+        output_id
+    };
+    let output_a = add(&mut backend, "out-a", port_a);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while accepted_a.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "initial RTMPS TLS connection never completed"
+        );
+        backend.on_ready();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    std::fs::write(&path, &pem_b).unwrap();
+    crate::egress::tls::resolve_trust_roots(Some(path.to_str().unwrap())).unwrap();
+    let output_b = add(&mut backend, "out-b", port_b);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while accepted_b.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "RTMPS TLS connection after PEM replacement never completed"
+        );
+        backend.on_ready();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    backend.on_command(EgressCommand::Remove(output_a));
+    backend.on_command(EgressCommand::Remove(output_b));
+    backend.on_shutdown();
+    let _ = std::fs::remove_file(&path);
 }

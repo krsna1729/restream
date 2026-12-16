@@ -72,11 +72,16 @@ Outputs are `ProtocolSpec` values (`crates/restream-engine/src/egress/command.rs
 (with `tls` for RTMPS), `Srt`, `HlsPut`, `Moq`, `Sink` (discard, for load
 tests) and `Pipeline` (publish into another pipeline's input). Recording and
 HLS preview also read the rings; they are not fabric outputs. The MoQ origin
-serves pipelines to direct subscribers from the MoQ ingest thread
-(`restream_engine::moq::origin`). `moq-net` drives moq-lite and IETF MOQT sessions on
-the existing `!Send` owner. `moq-mux` supplies dual hang/MSF catalogs and
-write-through grouping; published LOC frames share one allocation across
-subscribers and broadcast cache byte budgets follow recent group sizes.
+serves pipelines to direct subscribers from a dedicated `moq-origin` Owner
+thread (`restream_engine::moq::origin`): viewer transport sessions stay on
+`moq-ingest`, reach origin state through a bounded attach command channel and
+share immutable payload `Bytes`. A viewer slot is owned by its `OriginGrant`
+and released by RAII drop; the last `OriginSession` leaving a generation sets
+its retire flag and wakes the owner over the shared one-slot retire wake to
+close and remove that generation. `moq-net` drives moq-lite and IETF MOQT sessions on the existing
+`!Send` owner. `moq-mux` supplies dual hang/MSF catalogs and write-through
+grouping; published LOC frames share one allocation across subscribers and
+broadcast cache byte budgets follow recent group sizes.
 
 The control plane decides what runs. It never carries media packets.
 
@@ -208,7 +213,9 @@ leaf package does not validate its downstream integration.
   providers. TLS 1.3 prefers hybrid `X25519MLKEM768` key exchange and still
   interoperates with classical-only peers. This changes key exchange, not
   certificate authentication, and keeps TLS 1.2 available where it was
-  already supported. Compio 0.19 still needs its `ring` feature for QUIC
+  already supported. Certificate chains and PEM root bundles share the
+  `restream_core::pem_limits` bounds (16 certificates for a chain, 512 for a
+  CA trust bundle, 64 KiB DER each, 2 MiB PEM) before parsing. Compio 0.19 still needs its `ring` feature for QUIC
   endpoint helpers, ALPN inspection and token crypto; it does not choose the
   TLS session provider. `ring` also remains for Web Push, webhook HMAC and
   Reqwest's unused platform-verifier path.
@@ -292,6 +299,7 @@ flowchart TD
         O2["srt-in-PORT"]
         O3["moq-ingest"]
         O4["egress-shard-N fabric shards"]
+        O5["moq-origin"]
     end
     subgraph Os["Dedicated OS threads"]
         T1["restream-ffin, restream-ffout"]
@@ -309,7 +317,8 @@ flowchart TD
 | MEDIA | `restream-media` | `clamp(C, 1, 4)` | `RESTREAM_MEDIA_WORKERS` | continuous container work (`MediaServiceClass`): shared TS mux, HLS TS and fMP4 segmenters, recording, audio router, file-ingest demux, HLS push sessions |
 | RTMP ingress | `restream-rtmp-compio-owner-<i>` | 1 | `RESTREAM_RTMP_INGRESS_OWNERS` (1–64, one `SO_REUSEPORT` listener each) | sockets, handshake, chunk parsing, AMF, and inline ingest media |
 | SRT ingress | `srt-in-<port>[-<i>]` | 1 | `RESTREAM_SRT_INGRESS_OWNERS` | one srt-rs Compio `Owner` each; demux and ring publish inline |
-| MoQ ingest | `moq-ingest` | 1 when enabled | `RESTREAM_MOQ_INGEST_LISTEN` | QUIC endpoint, sessions, frame conversion, ring push, MoQ origin |
+| MoQ ingest | `moq-ingest` | 1 when enabled | `RESTREAM_MOQ_INGEST_LISTEN` | QUIC endpoint, publisher and viewer transport sessions, handshake, frame conversion, ring push |
+| MoQ origin | `moq-origin` | 1 when MoQ ingest is enabled | `RESTREAM_MOQ_INGEST_LISTEN` | served generations, source-ring pumps, track-set watchers and shared-`Bytes` fanout to viewer sessions |
 | Egress fabric | `egress-shard-<n>` | grows with load, at most `clamp(C, 2, 8)` per fabric | `RESTREAM_EGRESS_SHARDS` (ceiling) | one fabric per feed and protocol (per HLS store for HLS PUT); RTMP/RTMPS, SRT, HLS PUT and MoQ shards each run a Compio runtime |
 | OS threads | `restream-ffin`, `restream-ffout`, recording writer, `dns-resolve` (16 available, one replaced when its lookup passes the 500 ms slow threshold, at most 128) and `dns-deadline` | per stage; one resolver pool per process | — | blocking FFmpeg pipes, disk writes, every hostname lookup (`crates/restream-engine/src/resolver.rs`) |
 
@@ -323,7 +332,10 @@ Ownership rules:
 - **Transport stays on its owner.** Each SRT, RTMP, RTMPS and MoQ connection
   keeps its socket, protocol state, timers, buffers, I/O completions and
   teardown on one Compio thread. RTMPS keeps that owner through the rustls
-  handshake and kernel TLS.
+  handshake and kernel TLS. The MoQ listener keeps viewer transport sessions
+  on `moq-ingest`; served origin generations, pumps and watchers live on
+  `moq-origin`. Only bounded attach commands, viewer slots/retire wakes and
+  shared `Bytes` cross between those owners.
 - **Only typed messages cross to Tokio.** Bounded control and lifecycle
   messages, snapshots and shared media buffers may cross. Raw sockets, borrowed
   file descriptors, Tokio network wrappers and Tokio duplex streams must not.
@@ -591,10 +603,11 @@ many entities, so each entity has a panic boundary where its bytes enter:
 | HLS PUT output on the egress fabric | Slot visit in `egress::backends::hls_put_shard::HlsPutShardBackend::drive` | That output closes, its upload status records the panic and its task retries it. The shard keeps uploading the other outputs |
 | RTMP ingest connection | Connection future in `rtmp::listener::run_compio_owner` | That connection closes. Its parser charge and gate lease drop with it |
 | SRT ingest peer | `srt::ingress_owner::OwnerLoop::contain_peer_media` | That peer's media state is discarded without flush and the peer is disconnected. Its Owner byte budget share returns |
-| MoQ connection (handshake, publisher or origin viewer) | Connection task in `moq::ingest::listener::accept_loop` | That connection closes (`restream.moq.ingest.connection_panicked`). Its connection and per-client slots, its viewer slot and generation attachment drop with it; an admitted publisher's attempt ends as `abandoned`. The listener thread keeps serving the rest |
+| MoQ connection (handshake, publisher or origin viewer) | Connection task in `moq::ingest::listener::accept_loop` | That connection closes (`restream.moq.ingest.connection_panicked`). Its connection and per-client slots, its viewer slot and generation attachment drop with it; an admitted publisher's attempt ends as `abandoned`. The listener thread keeps serving the rest, and the origin owner drops that viewer's attachment |
+| MoQ origin owner | Per-attach task in `moq::origin::owner::serve_origin`; the thread entry in `run_origin_thread` | A panic while attaching one viewer is counted and refuses only that viewer (`restream.moq.origin.attach_panicked`); the owner keeps serving its other generations and viewers. Any other origin-owner panic is counted at the thread entry (`restream.moq.origin.faulted`), ends `moq-origin`, cancels the paired listener run and lets the supervisor restart both |
 | HLS push session | The MEDIA task its supervisor awaits (`hls_ingest::registry::supervise_session` through `executor::run_with_class`) | That session ends as failed (`media-executor`) and is counted. Its attempt is released; the key's next object starts a new session. Other keys' sessions keep running |
 | HLS push object | The upload's connection task (`api::http_server::serve`); its playlist parse on the blocking pool (`hls_ingest::registry::parse_playlist_off_worker`) | That connection closes, or that playlist is refused with `503` and counted. Its upload slot and buffer claims drop with it |
-| RTMP, SRT and MoQ listener | `bootstrap::listener_supervisor` (a MoQ listener thread panic is first caught at its thread entry, `restream.moq.ingest.faulted`) | A listener that ends without shutdown, or fails to start again, restarts after 1 s, doubling to 30 s; the delay resets after 60 s of healthy running |
+| RTMP, SRT and MoQ listener | `bootstrap::listener_supervisor` (a MoQ listener thread panic is first caught at its thread entry, `restream.moq.ingest.faulted`, and an origin-owner panic at `restream.moq.origin.faulted`) | A listener that ends without shutdown, either MoQ owner ends, or it fails to start again: both MoQ threads are stopped and joined, then the listener restarts after 1 s, doubling to 30 s; the delay resets after 60 s of healthy running |
 | Ingest attempt, any protocol | `ingest_lease::IngestLease` drop | The attempt ends as `abandoned` and its stream key is free for the next publisher. Other attempts on the pipeline keep running |
 
 This diagram shows what a contained panic ends and what keeps running.

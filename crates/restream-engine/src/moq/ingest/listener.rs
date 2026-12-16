@@ -1,6 +1,10 @@
 //! The MoQ listener: one OS thread "moq-ingest" with its own Compio runtime
 //! owns the UDP endpoint (native QUIC and HTTP/3 WebTransport on one port,
-//! moq-lite or IETF MOQT), every connection and its media. Tokio only admits,
+//! moq-lite or IETF MOQT), every connection and its media. Origin state,
+//! broadcast pumps and generation watchers live on their own OS/Compio thread
+//! "moq-origin" ([`crate::moq::origin::OriginRuntime`]); the listener hands
+//! viewer admittance and generation attachments over a bounded command channel
+//! and the `!Send` transport stays on its own owner. Tokio only admits,
 //! probes and records ([`super::TokioLifecycle`]).
 //!
 //! Each accepted connection runs as a local task: transport handshake, MoQ
@@ -17,11 +21,12 @@
 //! either cap. Shutdown closes the endpoint, gives the
 //! sessions a moment to close cleanly and ends every remaining one with its
 //! input released. The bootstrap supervises the listener as it does RTMP and
-//! SRT: [`MoqListener::run`] returns once the thread has ended, and a listener
-//! that ends without a shutdown is started again after a backoff.
+//! SRT: [`MoqListener::run`] returns once both threads have ended, and a
+//! listener that ends without a shutdown is started again after a backoff.
 
 use std::cell::Cell;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,19 +40,68 @@ use super::session::{SessionLimits, publish};
 use super::{MoqIngestServer, TokioLifecycle};
 use crate::config::{MoqIngestConfig, MoqIngestSetting};
 use crate::engine::MediaEngine;
+use crate::engine_registries::RegisteredOsThread;
 use crate::ingest_auth::PipelineAccessAuthenticator;
-use crate::moq::origin::{Origin, request_token};
+use crate::moq::origin::{OriginClient, OriginRuntime, request_token};
 use crate::moq_transport as transport;
 use crate::security::IngestSecurityService;
+use restream_core::pem_limits;
 use restream_moq::tls;
 use restream_sync::client_slots::ClientSlots;
 
 /// How long shutdown waits for sessions to close before dropping them.
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(1);
 
+#[cfg(test)]
+static LIVE_LISTENER_THREADS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn live_listener_threads(engine: &MediaEngine) -> usize {
+    LIVE_LISTENER_THREADS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&(engine as *const MediaEngine as usize))
+        .copied()
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+struct LiveListenerThread {
+    engine: usize,
+}
+
+#[cfg(test)]
+impl LiveListenerThread {
+    fn enter(engine: usize) -> Self {
+        let mut counts = LIVE_LISTENER_THREADS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let count = counts.entry(engine).or_insert(0);
+        *count = count.saturating_add(1);
+        Self { engine }
+    }
+}
+
+#[cfg(test)]
+impl Drop for LiveListenerThread {
+    fn drop(&mut self) {
+        let mut counts = LIVE_LISTENER_THREADS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(count) = counts.get_mut(&self.engine) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.engine);
+            }
+        }
+    }
+}
+
 struct Listener {
     lifecycle: TokioLifecycle,
-    origin: Rc<Origin>,
+    origin: OriginClient,
     limits: SessionLimits,
     shutdown: CancellationToken,
     /// Every connection task, for the shutdown drain.
@@ -78,9 +132,9 @@ impl Drop for CapSlot {
 }
 
 /// The MoQ ingest listener the bootstrap supervises. [`Self::run`] serves
-/// until the listener thread ends, so its caller restarts it after a fault:
-/// a thread-entry panic, an accept loop that ended without a shutdown, or a
-/// failed start.
+/// until both the listener and origin-owner threads end, so its caller
+/// restarts it after a fault: a thread-entry panic in either owner, an accept
+/// loop that ended without a shutdown, or a failed start.
 pub struct MoqListener {
     config: MoqIngestConfig,
     engine: Arc<MediaEngine>,
@@ -120,7 +174,7 @@ impl MoqListener {
     }
 
     /// `server` serves sessions for `engine`, which also stops and joins
-    /// the listener thread with its other listeners.
+    /// the MoQ listener and origin threads with its other listeners.
     fn configured(
         config: MoqIngestConfig,
         engine: Arc<MediaEngine>,
@@ -139,11 +193,11 @@ impl MoqListener {
         })
     }
 
-    /// Start the listener thread, send its bound address on `started`, then
-    /// wait until the thread ends. A failed start is logged and returns at
-    /// once, dropping `started`.
+    /// Start the origin and listener threads, send the bound address on
+    /// `started`, then wait until both threads end. A failed start is logged
+    /// and returns at once, dropping `started`.
     pub async fn run(self: Arc<Self>, started: Option<tokio::sync::oneshot::Sender<SocketAddr>>) {
-        let (local, ended) = match self.start().await {
+        let (local, running) = match self.start().await {
             Ok(running) => running,
             Err(reason) => {
                 error!(
@@ -166,47 +220,163 @@ impl MoqListener {
         if let Some(started) = started {
             let _ = started.send(local);
         }
-        // Resolves when the thread's closure ends, however it ends.
-        let _ = ended.await;
+        running.wait().await;
     }
 
-    /// Start the listener thread and wait until its endpoint is bound; the
-    /// receiver resolves once the thread has ended. The thread is joined and
-    /// stopped with the engine's other listeners: its shutdown is registered
-    /// before it starts, so a shutdown during the start still reaches it. An
-    /// error leaves no thread running.
-    async fn start(&self) -> Result<(SocketAddr, tokio::sync::oneshot::Receiver<()>), String> {
+    /// Start the origin owner and listener threads and wait until both have
+    /// started (origin ready, endpoint bound). Both are joined and stopped with
+    /// the engine's other listeners: the shutdown is registered before they
+    /// start, so a shutdown during the start still reaches them. An error
+    /// awaits both sentinels and joins any started thread before returning.
+    async fn start(&self) -> Result<(SocketAddr, StartedListener), String> {
         let config = &self.config;
         let server = self.server.clone();
         let tokio = tokio::runtime::Handle::current();
-        let shutdown = self.shutdown.clone();
+        #[cfg(test)]
+        let engine_key = Arc::as_ptr(&self.engine) as usize;
+        let run_shutdown = self.shutdown.child_token();
+        let OriginRuntime {
+            client: origin,
+            thread: origin_thread,
+            ended: origin_ended,
+        } = OriginRuntime::start(
+            self.engine.clone(),
+            config.origin_max_viewers,
+            config.max_connections.max(1),
+            run_shutdown.clone(),
+        )
+        .await?;
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let (ended_tx, ended_rx) = tokio::sync::oneshot::channel::<()>();
-        let thread = std::thread::Builder::new()
+        let thread = match std::thread::Builder::new()
             .name("moq-ingest".to_string())
             .spawn({
                 let config = config.clone();
-                let engine = self.engine.clone();
+                let shutdown = run_shutdown.clone();
                 move || {
                     let _ended = ended_tx;
-                    run_thread(&config, engine, server, tokio, shutdown, ready_tx);
+                    #[cfg(test)]
+                    let _live = LiveListenerThread::enter(engine_key);
+                    run_thread(&config, server, tokio, shutdown, origin, ready_tx);
                 }
-            })
-            .map_err(|error| format!("spawn the MoQ listener thread: {error}"))?;
-        let local = ready_rx
+            }) {
+            Ok(thread) => thread,
+            Err(error) => {
+                run_shutdown.cancel();
+                let _ = origin_ended.await;
+                join_thread(origin_thread).await;
+                return Err(format!("spawn the MoQ listener thread: {error}"));
+            }
+        };
+        let local = match ready_rx
             .await
-            .unwrap_or_else(|_| Err("the MoQ listener thread exited before binding".to_string()))?;
-        self.engine.register_os_thread(thread);
-        Ok((local, ended_rx))
+            .unwrap_or_else(|_| Err("the MoQ listener thread exited before binding".to_string()))
+        {
+            Ok(local) => local,
+            Err(reason) => {
+                run_shutdown.cancel();
+                let _ = origin_ended.await;
+                let _ = ended_rx.await;
+                join_thread(thread).await;
+                join_thread(origin_thread).await;
+                return Err(reason);
+            }
+        };
+        let listener_thread = self.engine.register_os_thread_handle(thread);
+        let origin_thread = self.engine.register_os_thread_handle(origin_thread);
+        Ok((
+            local,
+            StartedListener {
+                listener_ended: ended_rx,
+                origin_ended,
+                shutdown: run_shutdown,
+                engine: self.engine.clone(),
+                listener_thread,
+                origin_thread,
+            },
+        ))
     }
+}
+
+/// The two threads of one started listener run. Either thread ending cancels
+/// the other; `run` waits for both to finish so a replacement cannot overlap
+/// the old threads.
+struct StartedListener {
+    listener_ended: tokio::sync::oneshot::Receiver<()>,
+    origin_ended: tokio::sync::oneshot::Receiver<()>,
+    shutdown: CancellationToken,
+    engine: Arc<MediaEngine>,
+    listener_thread: Arc<RegisteredOsThread>,
+    origin_thread: Arc<RegisteredOsThread>,
+}
+
+impl std::fmt::Debug for StartedListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartedListener").finish_non_exhaustive()
+    }
+}
+
+impl StartedListener {
+    async fn wait(self) {
+        let Self {
+            mut listener_ended,
+            mut origin_ended,
+            shutdown,
+            engine,
+            listener_thread,
+            origin_thread,
+        } = self;
+        let mut listener_done = false;
+        let mut origin_done = false;
+        while !(listener_done && origin_done) {
+            tokio::select! {
+                _ = &mut listener_ended, if !listener_done => {
+                    listener_done = true;
+                    shutdown.cancel();
+                }
+                _ = &mut origin_ended, if !origin_done => {
+                    origin_done = true;
+                    shutdown.cancel();
+                }
+            }
+        }
+        join_registered_threads(engine, listener_thread, origin_thread).await;
+    }
+}
+
+/// Join both stopped MoQ threads off the Tokio worker before `run` returns or
+/// a supervisor restarts the listener on the same port.
+async fn join_registered_threads(
+    engine: Arc<MediaEngine>,
+    listener: Arc<RegisteredOsThread>,
+    origin: Arc<RegisteredOsThread>,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        for thread in [listener, origin] {
+            if let Some(handle) = thread.take_handle() {
+                let _ = handle.join();
+            }
+            thread.mark_stopped();
+            engine.remove_os_thread(&thread);
+        }
+    })
+    .await;
+}
+
+/// Join a stopped MoQ OS thread off the Tokio worker that awaits startup.
+async fn join_thread(thread: std::thread::JoinHandle<()>) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = thread.join();
+    })
+    .await;
 }
 
 fn run_thread(
     config: &MoqIngestConfig,
-    engine: Arc<MediaEngine>,
     server: Arc<MoqIngestServer>,
     tokio: tokio::runtime::Handle,
     shutdown: CancellationToken,
+    origin: OriginClient,
     ready: tokio::sync::oneshot::Sender<Result<SocketAddr, String>>,
 ) {
     let runtime = match compio::runtime::Runtime::new() {
@@ -222,7 +392,7 @@ fn run_thread(
     // listener. compio's `block_on` clears its executor before re-raising,
     // so no task is polled during this unwind.
     let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        serve(config, engine, server, tokio, shutdown, ready, runtime);
+        serve(config, server, tokio, shutdown, origin, ready, runtime);
     }));
     if let Err(payload) = served {
         let panic = crate::panic_boundary::record_contained(payload.as_ref());
@@ -237,10 +407,10 @@ fn run_thread(
 
 fn serve(
     config: &MoqIngestConfig,
-    engine: Arc<MediaEngine>,
     server: Arc<MoqIngestServer>,
     tokio: tokio::runtime::Handle,
     shutdown: CancellationToken,
+    origin: OriginClient,
     ready: tokio::sync::oneshot::Sender<Result<SocketAddr, String>>,
     runtime: compio::runtime::Runtime,
 ) {
@@ -261,7 +431,7 @@ fn serve(
         };
         let listener = Rc::new(Listener {
             lifecycle: TokioLifecycle::new(tokio.clone(), server),
-            origin: Origin::new(engine, config.origin_max_viewers),
+            origin,
             limits: SessionLimits::default(),
             shutdown,
             active: Cell::new(0),
@@ -291,9 +461,9 @@ fn serve(
 /// The TLS configuration from the PEM files, and the endpoint. Reading the
 /// files blocks this thread only, before it serves anything.
 async fn bind(config: &MoqIngestConfig) -> Result<Endpoint, String> {
-    let cert = std::fs::read(&config.tls_cert_path)
+    let cert = pem_limits::read_pem_file(Path::new(&config.tls_cert_path))
         .map_err(|error| format!("read {}: {error}", config.tls_cert_path))?;
-    let key = std::fs::read(&config.tls_key_path)
+    let key = pem_limits::read_pem_file(Path::new(&config.tls_key_path))
         .map_err(|error| format!("read {}: {error}", config.tls_key_path))?;
     let tls = tls::server_config(&transport::SERVER_ALPNS, &cert, &key)?;
     transport::server_endpoint(config.listen, tls)
@@ -394,7 +564,7 @@ async fn serve_connection(incoming: Incoming, listener: &Rc<Listener>, slot: Cap
             Ok(grant) => {
                 // Viewers are bounded by the origin's viewer cap, not this one.
                 drop(slot);
-                listener.origin.clone().serve(grant, handshake).await;
+                listener.origin.serve(grant, handshake).await;
             }
             Err(reject) => {
                 log_viewer_refused(peer, &reject);

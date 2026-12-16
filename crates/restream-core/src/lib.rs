@@ -11,6 +11,7 @@ pub mod codec;
 pub use codec::*;
 pub mod metadata;
 pub use metadata::{AudioMeta, DeclaredEncoder, VideoMeta};
+pub mod pem_limits;
 
 use bytes::Bytes;
 

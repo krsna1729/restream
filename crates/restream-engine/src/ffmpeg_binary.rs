@@ -253,12 +253,13 @@ fn expected_sha256<'a>(listing: &'a str, asset: &str) -> Option<&'a str> {
 fn http_client() -> Result<reqwest::Client, String> {
     let builder = match std::env::var_os("SSL_CERT_FILE") {
         Some(path) => {
-            let pem = std::fs::read(&path).map_err(|error| {
-                format!(
-                    "reading SSL_CERT_FILE {}: {error}",
-                    Path::new(&path).display()
-                )
-            })?;
+            let pem =
+                restream_core::pem_limits::read_pem_file(Path::new(&path)).map_err(|error| {
+                    format!(
+                        "reading SSL_CERT_FILE {}: {error}",
+                        Path::new(&path).display()
+                    )
+                })?;
             restream_http::client_builder_with_pem_roots(&pem)
                 .map_err(|error| format!("SSL_CERT_FILE: {error}"))?
         }

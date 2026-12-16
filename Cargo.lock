@@ -3511,6 +3511,7 @@ version = "0.1.0"
 dependencies = [
  "rcgen",
  "reqwest",
+ "restream-core",
  "rustls",
  "tokio",
  "tokio-rustls",
@@ -3547,6 +3548,7 @@ dependencies = [
  "moq-net",
  "percent-encoding",
  "rand 0.10.4",
+ "rcgen",
  "reqwest",
  "restream-core",
  "rustls",

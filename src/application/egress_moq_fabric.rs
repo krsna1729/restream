@@ -64,9 +64,9 @@ async fn load_moq_ca_file(
         return Ok(None);
     };
     let read = tokio::task::spawn_blocking(move || {
-        let root = ca_dir
-            .filter(|root| !root.is_empty())
-            .ok_or("MoQ output ca file requires operator setting RESTREAM_MOQ_CA_DIR")?;
+        let root = ca_dir.filter(|root| !root.is_empty()).ok_or_else(|| {
+            "MoQ output ca file requires operator setting RESTREAM_MOQ_CA_DIR".to_string()
+        })?;
         let path = Path::new(&ca_file);
         // RootDir and Prefix are unreachable after the absolute check on
         // Unix; naming them keeps confinement independent of the platform.
@@ -78,24 +78,38 @@ async fn load_moq_ca_file(
                 )
             })
         {
-            return Err("MoQ output ca file must be relative to RESTREAM_MOQ_CA_DIR without `..`");
+            return Err(
+                "MoQ output ca file must be relative to RESTREAM_MOQ_CA_DIR without `..`"
+                    .to_string(),
+            );
         }
-        let root =
-            std::fs::canonicalize(root).map_err(|_| "MoQ output CA directory is unavailable")?;
-        let path = std::fs::canonicalize(root.join(path))
-            .map_err(|_| "MoQ output ca file is unavailable in the configured CA directory")?;
+        let root = std::fs::canonicalize(root)
+            .map_err(|_| "MoQ output CA directory is unavailable".to_string())?;
+        let path = std::fs::canonicalize(root.join(path)).map_err(|_| {
+            "MoQ output ca file is unavailable in the configured CA directory".to_string()
+        })?;
         if !path.starts_with(&root) {
-            return Err("MoQ output ca file resolves outside the configured CA directory");
+            return Err(
+                "MoQ output ca file resolves outside the configured CA directory".to_string(),
+            );
         }
-        std::fs::read(path)
+        restream_core::pem_limits::read_pem_file(&path)
             .map(Some)
-            .map_err(|_| "MoQ output ca file is unreadable in the configured CA directory")
+            .map_err(|error| {
+                if error.contains("PEM limit") {
+                    format!(
+                        "MoQ output ca file exceeds the {}-byte PEM limit",
+                        restream_core::pem_limits::MAX_PEM_BYTES
+                    )
+                } else {
+                    "MoQ output ca file is unreadable in the configured CA directory".to_string()
+                }
+            })
     });
     tokio::time::timeout(MOQ_CA_READ_DEADLINE, read)
         .await
         .map_err(|_| "MoQ output ca file read timed out".to_string())?
         .map_err(|_| "MoQ output CA loading task failed".to_string())?
-        .map_err(str::to_string)
 }
 
 /// The publish startup for one output: the output ring's tracks and

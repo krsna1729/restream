@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use reqwest::{Client, ClientBuilder};
+use restream_core::pem_limits;
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
@@ -26,10 +27,19 @@ pub fn client_builder() -> ClientBuilder {
 /// A client builder that trusts webpki-roots and every certificate in the PEM
 /// bundle `pem`.
 pub fn client_builder_with_pem_roots(pem: &[u8]) -> Result<ClientBuilder, String> {
+    const WHAT: &str = "HTTP TLS root bundle";
+    pem_limits::check_pem_len(WHAT, pem.len())?;
     let mut roots = webpki_roots();
-    for certificate in CertificateDer::pem_slice_iter(pem) {
+    for (index, certificate) in CertificateDer::pem_slice_iter(pem).enumerate() {
+        let position = index + 1;
+        pem_limits::check_certificate_count(
+            WHAT,
+            position,
+            pem_limits::MAX_TRUST_BUNDLE_CERTIFICATES,
+        )?;
         let certificate =
             certificate.map_err(|error| format!("not a PEM certificate bundle: {error}"))?;
+        pem_limits::check_certificate_len(WHAT, position, certificate.as_ref().len())?;
         roots
             .add(certificate)
             .map_err(|error| format!("unusable root certificate: {error}"))?;
@@ -73,4 +83,70 @@ fn tls_config(roots: RootCertStore) -> ClientConfig {
     // preconfigured config's ALPN alone.
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use restream_core::pem_limits::{
+        MAX_CERTIFICATE_BYTES, MAX_PEM_BYTES, MAX_TRUST_BUNDLE_CERTIFICATES,
+    };
+
+    fn self_signed_pem() -> Vec<u8> {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        certified.cert.pem().into_bytes()
+    }
+
+    fn oversized_cert_pem() -> Vec<u8> {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &[1, 3, 6, 1, 4, 1, 57264, 99],
+                vec![0_u8; MAX_CERTIFICATE_BYTES],
+            ));
+        params.self_signed(&key).unwrap().pem().into_bytes()
+    }
+
+    #[test]
+    fn pem_root_bundle_enforces_byte_and_certificate_limits_at_the_boundary() {
+        let cert = self_signed_pem();
+        assert!(client_builder_with_pem_roots(&cert).is_ok());
+
+        let mut exact = cert.clone();
+        exact.resize(MAX_PEM_BYTES, b'\n');
+        assert!(client_builder_with_pem_roots(&exact).is_ok());
+        let mut oversized = exact;
+        oversized.push(b'\n');
+        let error = client_builder_with_pem_roots(&oversized).unwrap_err();
+        assert!(error.contains("PEM limit"), "{error}");
+
+        // System CA bundles carry well over the 16-certificate chain bound.
+        let os_like = cert.repeat(112);
+        assert!(os_like.len() < MAX_PEM_BYTES);
+        assert!(client_builder_with_pem_roots(&os_like).is_ok());
+
+        let exact_count = cert.repeat(MAX_TRUST_BUNDLE_CERTIFICATES);
+        assert!(exact_count.len() < MAX_PEM_BYTES);
+        assert!(client_builder_with_pem_roots(&exact_count).is_ok());
+        let too_many = cert.repeat(MAX_TRUST_BUNDLE_CERTIFICATES + 1);
+        assert!(too_many.len() < MAX_PEM_BYTES);
+        let error = client_builder_with_pem_roots(&too_many).unwrap_err();
+        assert!(error.contains("certificate limit"), "{error}");
+
+        let oversized_cert = oversized_cert_pem();
+        assert!(oversized_cert.len() < MAX_PEM_BYTES);
+        let error = client_builder_with_pem_roots(&oversized_cert).unwrap_err();
+        assert!(error.contains("certificate limit"), "{error}");
+    }
+
+    #[test]
+    fn pem_root_bundle_rejects_malformed_pem() {
+        let error = client_builder_with_pem_roots(
+            b"-----BEGIN CERTIFICATE-----\nnot-base64\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("not a PEM certificate bundle"), "{error}");
+    }
 }

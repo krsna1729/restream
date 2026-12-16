@@ -13,6 +13,7 @@ workspace = true
 # Use reqwest's preconfigured TLS backend; restream-http supplies the provider
 # and trust roots rather than using reqwest's TLS setup.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+restream-core = { path = "../restream-core" }
 rustls.workspace = true
 webpki-roots = "1.0"
 

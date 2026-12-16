@@ -221,6 +221,13 @@ fn moq_ca_directory_confines_url_paths() {
         error,
         "MoQ output ca file is unavailable in the configured CA directory"
     );
+    std::fs::write(
+        root.join("huge.pem"),
+        vec![b'x'; restream_core::pem_limits::MAX_PEM_BYTES + 1],
+    )
+    .unwrap();
+    let error = load("moqt://relay/live?ca=huge.pem", Some(&root)).unwrap_err();
+    assert!(error.contains("PEM limit"), "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

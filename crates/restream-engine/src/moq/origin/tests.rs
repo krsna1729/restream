@@ -12,15 +12,21 @@ use restream_moq::media::AUDIO_TRACK;
 use restream_moq::media::VIDEO_TRACK;
 use restream_moq::media::parse_loc_frame;
 
-/// An origin with a Tokio runtime for its pipeline lookups (kept alive by
+/// An engine with a Tokio runtime for its pipeline lookups (kept alive by
 /// the caller).
-fn origin(max_viewers: usize) -> (Rc<Origin>, Arc<MediaEngine>, tokio::runtime::Runtime) {
+fn engine_fixture() -> (Arc<MediaEngine>, tokio::runtime::Runtime) {
     let tokio = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .unwrap();
-    let engine = Arc::new(MediaEngine::new());
+    (Arc::new(MediaEngine::new()), tokio)
+}
+
+/// An origin with a Tokio runtime for its pipeline lookups (kept alive by
+/// the caller).
+fn origin(max_viewers: usize) -> (Rc<Origin>, Arc<MediaEngine>, tokio::runtime::Runtime) {
+    let (engine, tokio) = engine_fixture();
     let origin = Origin::new(engine.clone(), max_viewers);
     (origin, engine, tokio)
 }
@@ -679,6 +685,60 @@ async fn attach_viewer(
     (broadcast, session)
 }
 
+/// A viewer whose server handshake and session run on the transport thread,
+/// reaching the origin only through `client`'s bounded command channel.
+async fn try_attach_owner_viewer(
+    client: &OriginClient,
+    loopback: &Loopback,
+    pipeline_id: &str,
+) -> Result<(moq_net::broadcast::Consumer, moq_net::Session), String> {
+    let (token, _) = mint_token(pipeline_id);
+    let (transport_client, accepted) = loopback.native().await;
+    let origin = client.clone();
+    compio::runtime::spawn(async move {
+        let handshake = moq_net::Server::new()
+            .accept_request(Instant::now(), accepted.session.clone())
+            .await
+            .unwrap();
+        let grant = origin
+            .admit(&accepted, request_token(&accepted, handshake.path()))
+            .unwrap();
+        origin.serve(grant, handshake).await;
+    })
+    .detach();
+
+    let (viewer, driver) = origin::Producer::new(origin::Config::new(moq_net::Hop::random()));
+    compio::runtime::spawn(transport::run_driver(driver)).detach();
+    let (session, driver) = moq_net::Client::new()
+        .with_subscriber(viewer.clone())
+        .with_path(format!("/?token={token}"))
+        .connect(Instant::now(), transport_client)
+        .await
+        .map_err(|error| error.to_string())?;
+    compio::runtime::spawn(transport::run_driver(driver)).detach();
+
+    let consumer = viewer.consume();
+    consumer
+        .routed(pipeline_id)
+        .await
+        .ok_or_else(|| format!("route {pipeline_id} refused"))?;
+    let broadcast = consumer
+        .request_broadcast(pipeline_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok((broadcast, session))
+}
+
+async fn attach_owner_viewer(
+    client: &OriginClient,
+    loopback: &Loopback,
+    pipeline_id: &str,
+) -> (moq_net::broadcast::Consumer, moq_net::Session) {
+    try_attach_owner_viewer(client, loopback, pipeline_id)
+        .await
+        .unwrap()
+}
+
 fn push_audio(ring: &restream_sync::RingBuffer, pts: i64) {
     ring.push(MediaPacket {
         media_type: MediaType::Audio,
@@ -700,6 +760,568 @@ fn push_video_keyframe(ring: &restream_sync::RingBuffer) {
         is_keyframe: true,
         format: PayloadFormat::Raw,
         payload: Bytes::from([PARAMETER_SETS, &[0, 0, 0, 1], IDR].concat()),
+    });
+}
+
+#[test]
+fn the_origin_owner_runs_and_stops_on_its_own_thread() {
+    let (engine, tokio) = engine_fixture();
+    let _ = tokio.block_on(engine.get_or_create_pipeline("pipe-lifecycle"));
+    run(async {
+        let shutdown = CancellationToken::new();
+        let OriginRuntime {
+            client,
+            thread,
+            ended,
+        } = OriginRuntime::start(engine.clone(), 2, 4, shutdown.clone())
+            .await
+            .unwrap();
+        assert_ne!(
+            client.origin_thread_id(),
+            Some(std::thread::current().id()),
+            "the origin owner runs on its own OS thread"
+        );
+        assert_eq!(client.slots_in_use(), 0);
+        shutdown.cancel();
+        let _ = compio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("the origin owner ends on shutdown");
+        thread.join().expect("the origin thread joins");
+    });
+}
+
+#[test]
+fn a_panicking_attach_refuses_only_that_viewer_and_the_owner_keeps_serving() {
+    let (engine, tokio) = engine_fixture();
+    let live_ring = tokio.block_on(engine.get_or_create_pipeline("pipe-origin-live"));
+    live_ring.set_audio_tracks(vec![test_audio_meta()]);
+    run(async {
+        let shutdown = CancellationToken::new();
+        let OriginRuntime {
+            client,
+            thread,
+            ended,
+        } = OriginRuntime::start(engine.clone(), 8, 4, shutdown.clone())
+            .await
+            .unwrap();
+        let loopback = Loopback::new().await;
+        let owner_thread = client.origin_thread_id();
+        let before = crate::panic_boundary::contained_panics();
+        let attempt_client = client.clone();
+        compio::runtime::spawn(async move {
+            let loopback = Loopback::new().await;
+            let _ =
+                try_attach_owner_viewer(&attempt_client, &loopback, INJECTED_PANIC_ATTACH_PIPELINE)
+                    .await;
+        })
+        .detach();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::panic_boundary::contained_panics() == before {
+            assert!(Instant::now() < deadline, "the per-attach panic is counted");
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+        while client.slots_in_use() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the refused attach releases its viewer slot"
+            );
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            client.origin_thread_id(),
+            owner_thread,
+            "the owner thread stays alive after a per-attach panic"
+        );
+
+        let (broadcast, _session) = compio::time::timeout(
+            Duration::from_secs(5),
+            attach_owner_viewer(&client, &loopback, "pipe-origin-live"),
+        )
+        .await
+        .expect("another viewer attaches to the live pipeline");
+        let mut catalog = broadcast
+            .track("catalog.json")
+            .unwrap()
+            .subscribe(None)
+            .await
+            .unwrap();
+        push_audio(&live_ring, 0);
+        let mut group = compio::time::timeout(Duration::from_secs(5), catalog.recv_group())
+            .await
+            .expect("the surviving owner serves another pipeline")
+            .unwrap()
+            .unwrap();
+        assert!(group.read_frame().await.unwrap().is_some());
+
+        shutdown.cancel();
+        let _ = compio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("the origin owner drains and ends on shutdown");
+        assert_eq!(client.slots_in_use(), 0, "shutdown drained viewer slots");
+        thread.join().expect("the origin thread joins");
+    });
+}
+
+#[test]
+fn an_owner_loop_panic_ends_only_the_origin_thread_and_reports_its_end() {
+    let (engine, _tokio) = engine_fixture();
+    run(async {
+        let shutdown = CancellationToken::new();
+        let OriginRuntime {
+            client,
+            thread,
+            ended,
+        } = OriginRuntime::start(engine.clone(), 8, 4, shutdown.clone())
+            .await
+            .unwrap();
+        let before = crate::panic_boundary::contained_panics();
+        let attempt_client = client.clone();
+        compio::runtime::spawn(async move {
+            let loopback = Loopback::new().await;
+            let _ =
+                try_attach_owner_viewer(&attempt_client, &loopback, INJECTED_PANIC_OWNER_PIPELINE)
+                    .await;
+        })
+        .detach();
+        let _ = compio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("the origin thread reports its end after the owner-loop panic");
+        assert!(
+            crate::panic_boundary::contained_panics() > before,
+            "the thread-entry panic boundary counts the owner panic"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.slots_in_use() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the abandoned viewer releases its slot"
+            );
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+        thread
+            .join()
+            .expect("the origin thread joins after its panic");
+        shutdown.cancel();
+    });
+}
+
+#[test]
+fn origin_stop_and_panic_cancel_queued_and_late_attaches_promptly() {
+    let (engine, tokio) = engine_fixture();
+    let _ = tokio.block_on(engine.get_or_create_pipeline("pipe-queued-attach"));
+    run(async {
+        let shutdown = CancellationToken::new();
+        let OriginRuntime {
+            client,
+            thread,
+            ended,
+        } = OriginRuntime::start(engine.clone(), 8, 4, shutdown.clone())
+            .await
+            .unwrap();
+        let loopback = Loopback::new().await;
+        let (transport_client, accepted) = loopback.native().await;
+        let (token, _) = mint_token("pipe-queued-attach");
+        let grant = client.admit(&accepted, Some(&token)).expect("admitted");
+        assert_eq!(client.slots_in_use(), 1);
+
+        let blocker = engine.clone();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let held = tokio.spawn(async move {
+            blocker
+                .with_selected_source_ring("pipe-queued-attach", async |_ring| {
+                    let _ = held_tx.send(());
+                    std::future::pending::<()>().await;
+                })
+                .await;
+        });
+        tokio.block_on(held_rx).expect("the selection lock is held");
+        let started_before = client.attach_started();
+        let queued_client = client.clone();
+        let queued = compio::runtime::spawn(async move {
+            queued_client.attach_for_test("pipe-queued-attach").await
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.attach_started() == started_before {
+            assert!(Instant::now() < deadline, "the queued attach starts");
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+        shutdown.cancel();
+        let queued = compio::time::timeout(Duration::from_secs(5), queued)
+            .await
+            .expect("a queued attach cancels promptly on stop")
+            .expect("the attach task completes");
+        assert!(
+            queued.is_err(),
+            "a queued attach sees the origin as unavailable"
+        );
+        let _ = compio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("the origin thread ends after stopping");
+        drop(grant);
+        assert_eq!(
+            client.slots_in_use(),
+            0,
+            "the failed attach's grant releases its slot"
+        );
+        thread.join().expect("the origin thread joins");
+        held.abort();
+        let _ = compio::time::timeout(Duration::from_secs(5), held).await;
+
+        let late_client = client.clone();
+        let late = compio::runtime::spawn(async move {
+            late_client.attach_for_test("pipe-queued-attach").await
+        });
+        let late = compio::time::timeout(Duration::from_secs(2), late)
+            .await
+            .expect("a late attach returns promptly after stop")
+            .expect("the late attach task completes");
+        assert!(
+            late.is_err(),
+            "a late attach sees the origin as unavailable"
+        );
+        drop(transport_client);
+    });
+
+    run(async {
+        let shutdown = CancellationToken::new();
+        let OriginRuntime {
+            client,
+            thread,
+            ended,
+        } = OriginRuntime::start(engine.clone(), 8, 4, shutdown)
+            .await
+            .unwrap();
+        let panic_client = client.clone();
+        let attempted = compio::time::timeout(
+            Duration::from_secs(5),
+            compio::runtime::spawn(async move {
+                panic_client
+                    .attach_for_test(INJECTED_PANIC_OWNER_PIPELINE)
+                    .await
+            }),
+        )
+        .await
+        .expect("the owner-panicking attach returns promptly")
+        .expect("the attach task completes");
+        assert!(attempted.is_err(), "the owner panic abandons its attach");
+        let _ = compio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("the origin thread ends after its panic");
+        let loopback = Loopback::new().await;
+        let (_transport_client, accepted) = loopback.native().await;
+        let (token, _) = mint_token("pipe-late-after-panic");
+        let grant = client
+            .admit(&accepted, Some(&token))
+            .expect("the late grant is admitted");
+        assert_eq!(client.slots_in_use(), 1);
+        let late_client = client.clone();
+        let late = compio::time::timeout(
+            Duration::from_secs(2),
+            compio::runtime::spawn(async move {
+                late_client.attach_for_test("pipe-late-after-panic").await
+            }),
+        )
+        .await
+        .expect("a late attach returns promptly after panic")
+        .expect("the late attach task completes");
+        assert!(
+            late.is_err(),
+            "a late attach sees the panicked origin as unavailable"
+        );
+        drop(grant);
+        assert_eq!(
+            client.slots_in_use(),
+            0,
+            "the late grant releases its slot after panic"
+        );
+        thread.join().expect("the panicked origin thread joins");
+    });
+}
+
+#[test]
+fn the_origin_owner_serves_ordered_payloads_across_the_thread_boundary() {
+    let (engine, tokio) = engine_fixture();
+    let ring = tokio.block_on(engine.get_or_create_pipeline("pipe-owner-order"));
+    ring.set_audio_tracks(vec![test_audio_meta()]);
+    run(async {
+        let shutdown = CancellationToken::new();
+        let OriginRuntime {
+            client,
+            thread,
+            ended,
+        } = OriginRuntime::start(engine.clone(), 8, 4, shutdown.clone())
+            .await
+            .unwrap();
+        let loopback = Loopback::new().await;
+        let (broadcast, _session) =
+            attach_owner_viewer(&client, &loopback, "pipe-owner-order").await;
+        assert_eq!(client.slots_in_use(), 1, "the viewer holds one slot");
+        let mut audio = broadcast
+            .track(AUDIO_TRACK)
+            .unwrap()
+            .subscribe(None)
+            .await
+            .unwrap();
+
+        for i in 0..8u8 {
+            let pts = i64::from(i) * 21;
+            ring.push(MediaPacket {
+                media_type: MediaType::Audio,
+                track_index: 0,
+                pts,
+                dts: pts,
+                is_keyframe: false,
+                format: PayloadFormat::Raw,
+                payload: Bytes::from(vec![0xA0, i, 0xCC, 0xDD]),
+            });
+        }
+        let mut group = compio::time::timeout(Duration::from_secs(5), audio.recv_group())
+            .await
+            .expect("the first audio group crosses the boundary")
+            .unwrap()
+            .unwrap();
+        for i in 0..8u8 {
+            let frame = compio::time::timeout(Duration::from_secs(5), group.read_frame())
+                .await
+                .expect("every converted audio frame crosses the boundary")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                parse_loc_frame(frame.payload),
+                Ok((
+                    u64::from(i) * 21_000,
+                    Bytes::from(vec![0xA0, i, 0xCC, 0xDD])
+                )),
+                "frame {i} arrives once, in order, with its shared payload"
+            );
+        }
+
+        // A second publication after the pump drained proves the wake across
+        // the owner boundary is not lost and opens the next audio group.
+        for i in 0..8u8 {
+            let pts = 1000 + i64::from(i) * 21;
+            ring.push(MediaPacket {
+                media_type: MediaType::Audio,
+                track_index: 0,
+                pts,
+                dts: pts,
+                is_keyframe: false,
+                format: PayloadFormat::Raw,
+                payload: Bytes::from(vec![0xB0, i, 0xCC, 0xDD]),
+            });
+        }
+        let mut group = compio::time::timeout(Duration::from_secs(5), audio.recv_group())
+            .await
+            .expect("the next audio group crosses the boundary")
+            .unwrap()
+            .unwrap();
+        for i in 0..8u8 {
+            let frame = compio::time::timeout(Duration::from_secs(5), group.read_frame())
+                .await
+                .expect("every next audio frame crosses the boundary")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                parse_loc_frame(frame.payload),
+                Ok((
+                    (1000 + u64::from(i) * 21) * 1000,
+                    Bytes::from(vec![0xB0, i, 0xCC, 0xDD])
+                )),
+                "next frame {i} arrives once, in order"
+            );
+        }
+
+        // Shutdown with a live viewer drains its grant and closes the session.
+        shutdown.cancel();
+        let _ = compio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("the origin owner drains and ends on shutdown");
+        assert_eq!(client.slots_in_use(), 0, "shutdown drained viewer slots");
+        thread.join().expect("the origin thread joins");
+    });
+}
+
+#[test]
+fn a_viewer_disconnect_retires_the_generation_and_reconnect_starts_a_new_one() {
+    let (engine, tokio) = engine_fixture();
+    let ring = tokio.block_on(engine.get_or_create_pipeline("pipe-reconnect"));
+    ring.set_audio_tracks(vec![test_audio_meta()]);
+    run(async {
+        let shutdown = CancellationToken::new();
+        let OriginRuntime {
+            client,
+            thread,
+            ended,
+        } = OriginRuntime::start(engine.clone(), 8, 4, shutdown.clone())
+            .await
+            .unwrap();
+        let loopback = Loopback::new().await;
+        let (first_broadcast, first_session) =
+            attach_owner_viewer(&client, &loopback, "pipe-reconnect").await;
+        assert_eq!(
+            *client.attached_generation.lock().unwrap(),
+            Some(1),
+            "the first viewer installs generation 1"
+        );
+        drop(first_broadcast);
+        drop(first_session);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.slots_in_use() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the disconnected viewer releases its origin slot"
+            );
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let (second_broadcast, _second_session) =
+            attach_owner_viewer(&client, &loopback, "pipe-reconnect").await;
+        assert_eq!(
+            *client.attached_generation.lock().unwrap(),
+            Some(2),
+            "reconnect retires generation 1 and installs generation 2"
+        );
+        let mut catalog = second_broadcast
+            .track("catalog.json")
+            .unwrap()
+            .subscribe(None)
+            .await
+            .unwrap();
+        push_audio(&ring, 0);
+        let mut group = compio::time::timeout(Duration::from_secs(5), catalog.recv_group())
+            .await
+            .expect("the replacement generation publishes its catalog")
+            .unwrap()
+            .unwrap();
+        let frame = group.read_frame().await.unwrap().unwrap();
+        let catalog: hang::Catalog = hang::Catalog::from_slice(&frame.payload).unwrap();
+        assert!(
+            catalog.audio.renditions.contains_key(AUDIO_TRACK),
+            "the replacement broadcasts the pipeline's audio track"
+        );
+
+        shutdown.cancel();
+        let _ = compio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("the origin owner drains and ends on shutdown");
+        thread.join().expect("the origin thread joins");
+    });
+}
+
+#[test]
+fn a_blocked_attach_does_not_block_the_owner_or_other_viewers() {
+    let (engine, tokio) = engine_fixture();
+    for pipeline_id in ["pipe-blocked", "pipe-live"] {
+        let ring = tokio.block_on(engine.get_or_create_pipeline(pipeline_id));
+        ring.set_audio_tracks(vec![test_audio_meta()]);
+    }
+    let live_ring = tokio.block_on(engine.source_ring("pipe-live")).unwrap();
+
+    let blocker_engine = engine.clone();
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let held = tokio.spawn(async move {
+        blocker_engine
+            .with_selected_source_ring("pipe-blocked", async |_ring| {
+                let _ = held_tx.send(());
+                std::future::pending::<()>().await;
+            })
+            .await;
+    });
+    tokio.block_on(held_rx).expect("the selection lock is held");
+
+    run(async {
+        let shutdown = CancellationToken::new();
+        let OriginRuntime {
+            client,
+            thread,
+            ended,
+        } = OriginRuntime::start(engine.clone(), 8, 4, shutdown.clone())
+            .await
+            .unwrap();
+        let loopback = Loopback::new().await;
+
+        // The first viewer's attach reaches the owner and waits on the held
+        // pipeline selection without holding the owner's command loop.
+        let (token, _) = mint_token("pipe-blocked");
+        let (blocked_transport, accepted) = loopback.native().await;
+        let blocked_client = client.clone();
+        compio::runtime::spawn(async move {
+            let handshake = moq_net::Server::new()
+                .accept_request(Instant::now(), accepted.session.clone())
+                .await
+                .unwrap();
+            let grant = blocked_client
+                .admit(&accepted, request_token(&accepted, handshake.path()))
+                .unwrap();
+            blocked_client.serve(grant, handshake).await;
+        })
+        .detach();
+        let (blocked_viewer, blocked_driver) =
+            origin::Producer::new(origin::Config::new(moq_net::Hop::random()));
+        compio::runtime::spawn(transport::run_driver(blocked_driver)).detach();
+        let blocked_connect = compio::runtime::spawn(async move {
+            let (session, driver) = moq_net::Client::new()
+                .with_subscriber(blocked_viewer.clone())
+                .with_path(format!("/?token={token}"))
+                .connect(Instant::now(), blocked_transport)
+                .await
+                .unwrap();
+            compio::runtime::spawn(transport::run_driver(driver)).detach();
+            let consumer = blocked_viewer.consume();
+            consumer.routed("pipe-blocked").await.unwrap();
+            session
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.attach_started() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the blocked viewer reaches the owner's attach command"
+            );
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Another pipeline's viewer attaches and receives media while the
+        // blocked attach is still pending on the held selection lock.
+        let (broadcast, _session) = compio::time::timeout(
+            Duration::from_secs(5),
+            attach_owner_viewer(&client, &loopback, "pipe-live"),
+        )
+        .await
+        .expect("the owner keeps serving another pipeline");
+        let mut catalog = broadcast
+            .track("catalog.json")
+            .unwrap()
+            .subscribe(None)
+            .await
+            .unwrap();
+        push_audio(&live_ring, 0);
+        let mut group = compio::time::timeout(Duration::from_secs(5), catalog.recv_group())
+            .await
+            .expect("the live viewer receives its catalog while the attach is blocked")
+            .unwrap()
+            .unwrap();
+        assert!(group.read_frame().await.unwrap().is_some());
+        assert_eq!(
+            *client.attached_generation.lock().unwrap(),
+            Some(1),
+            "the live viewer attached while the blocked attach was pending"
+        );
+
+        held.abort();
+        let _ = compio::time::timeout(Duration::from_secs(5), held)
+            .await
+            .expect("the held selection task cancels");
+        let _ = compio::time::timeout(Duration::from_secs(5), blocked_connect)
+            .await
+            .expect("the blocked viewer finishes after the selection releases")
+            .expect("the blocked viewer's connect task ends cleanly");
+
+        shutdown.cancel();
+        let _ = compio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("the origin owner drains and ends on shutdown");
+        thread.join().expect("the origin thread joins");
     });
 }
 

@@ -95,6 +95,59 @@ async fn an_unreadable_certificate_fails_the_start_and_leaves_nothing_running() 
 }
 
 #[tokio::test]
+async fn failed_starts_join_both_threads_before_returning() {
+    let engine = Arc::new(MediaEngine::new());
+    let listener = MoqListener::configured(
+        MoqIngestConfig {
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            tls_cert_path: "/nonexistent/moq-fail-join-cert.pem".to_string(),
+            tls_key_path: "/nonexistent/moq-fail-join-key.pem".to_string(),
+            max_connections: 4,
+            origin_max_viewers: 4,
+            max_connections_per_ip: 4,
+        },
+        engine.clone(),
+        server(&engine),
+    );
+    for attempt in 0..3 {
+        let error = listener.start().await.unwrap_err();
+        assert!(error.contains("moq-fail-join-cert.pem"), "{error}");
+        assert_eq!(
+            super::live_listener_threads(&engine),
+            0,
+            "failed start {attempt} joins the listener thread before returning"
+        );
+        assert_eq!(
+            crate::moq::origin::live_origin_threads(&engine),
+            0,
+            "failed start {attempt} joins the origin thread before returning"
+        );
+    }
+    assert!(
+        engine.drain_os_thread_handles().is_empty(),
+        "failed starts register no OS thread handles"
+    );
+    engine.shutdown_listeners();
+}
+
+#[tokio::test]
+async fn an_oversized_certificate_file_fails_the_start_before_parsing() {
+    let certs = Certs::new("oversized-cert");
+    std::fs::write(
+        certs.0.join("cert.pem"),
+        vec![b'x'; restream_core::pem_limits::MAX_PEM_BYTES + 1],
+    )
+    .unwrap();
+    let engine = Arc::new(MediaEngine::new());
+    let error = MoqListener::configured(certs.config(4), engine.clone(), server(&engine))
+        .start()
+        .await
+        .unwrap_err();
+    assert!(error.contains("PEM limit"), "{error}");
+    assert!(engine.drain_os_thread_handles().is_empty());
+}
+
+#[tokio::test]
 async fn repeated_failed_starts_keep_only_one_shutdown_hook() {
     let engine = Arc::new(MediaEngine::new());
     let listener = MoqListener::new(
@@ -139,18 +192,15 @@ async fn shutdown_before_start_still_stops_and_joins_the_listener() {
     tokio::time::timeout(Duration::from_secs(5), listener.run(None))
         .await
         .expect("shutdown remains visible when the listener starts");
-    let threads = engine.drain_os_thread_handles();
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || {
-            for thread in threads {
-                thread.join().expect("the listener thread ends cleanly");
-            }
-        }),
-    )
-    .await
-    .expect("the stopped listener joins")
-    .unwrap();
+    assert_eq!(
+        engine.running_os_thread_count(),
+        0,
+        "the stopped listener joined both of its threads"
+    );
+    assert!(
+        engine.drain_os_thread_handles().is_empty(),
+        "the stopped listener unregistered both joined threads"
+    );
 }
 
 /// Publish key `moq-key` (one AAC track) to `addr` until `done`.
@@ -554,26 +604,132 @@ async fn a_faulted_listener_returns_and_its_restart_on_the_same_port_serves() {
     publisher.await.unwrap();
 
     engine.shutdown_listeners();
-    let threads = engine.drain_os_thread_handles();
-    assert!(
-        !threads.is_empty(),
-        "the restarted listener registered its thread"
-    );
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || {
-            threads
-                .into_iter()
-                .for_each(|thread| thread.join().expect("no panic escapes a listener thread"))
-        }),
-    )
-    .await
-    .expect("every listener thread joins at shutdown")
-    .unwrap();
-    tokio::time::timeout(Duration::from_secs(1), restarted)
+    tokio::time::timeout(Duration::from_secs(5), restarted)
         .await
-        .expect("the restarted listener's run returns once its thread joined")
+        .expect("the restarted listener's run returns once both threads joined")
         .unwrap();
+    assert_eq!(
+        engine.running_os_thread_count(),
+        0,
+        "both restarted threads joined at shutdown"
+    );
+    assert!(
+        engine.drain_os_thread_handles().is_empty(),
+        "the restarted listener unregistered both joined threads"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_origin_owner_panic_cancels_the_listener_and_restarts_both_on_the_same_port() {
+    let certs = Certs::new("origin-restart");
+    let engine = Arc::new(MediaEngine::new());
+    let first = MoqListener::configured(certs.config(4), engine.clone(), server(&engine));
+    let (started, addr) = tokio::sync::oneshot::channel();
+    let first_run = tokio::spawn(first.run(Some(started)));
+    let addr = addr.await.expect("the listener starts");
+    let before_panics = crate::panic_boundary::contained_panics();
+    let before_restarts = engine.moq_listener_health().restarts;
+
+    tokio::task::spawn_blocking(move || {
+        run(async move {
+            let endpoint = transport::client_endpoint(AddressFamily::V4).await.unwrap();
+            let client = transport::connect(
+                &endpoint,
+                addr,
+                LOOPBACK_SERVER_NAME,
+                loopback_client_tls(transport::MOQ_ALPNS),
+            )
+            .await
+            .unwrap();
+            let (viewer, origin_driver) = moq_net::origin::Producer::new(
+                moq_net::origin::Config::new(moq_net::Hop::random()),
+            );
+            compio::runtime::spawn(transport::run_driver(origin_driver)).detach();
+            let (token, _) =
+                crate::moq::origin::mint_token(crate::moq::origin::INJECTED_PANIC_OWNER_PIPELINE);
+            if let Ok((session, driver)) = moq_net::Client::new()
+                .with_subscriber(viewer)
+                .with_path(format!("/?token={token}"))
+                .connect(Instant::now(), client)
+                .await
+            {
+                compio::runtime::spawn(transport::run_driver(driver)).detach();
+                let _ = compio::time::timeout(Duration::from_secs(2), session.closed()).await;
+            }
+        });
+    })
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), first_run)
+        .await
+        .expect("the origin-owner panic cancels the paired listener run")
+        .expect("no panic escapes the MoQ listener");
+    assert!(
+        crate::panic_boundary::contained_panics() > before_panics,
+        "the origin-owner panic is counted at the origin thread entry"
+    );
+    assert_eq!(
+        engine.running_os_thread_count(),
+        0,
+        "both old MoQ threads joined before the listener run returned"
+    );
+    assert!(
+        engine.drain_os_thread_handles().is_empty(),
+        "the listener run took both registered handles and joined them before restart"
+    );
+
+    // What `SupervisedListener` does: count the restart and run replacement
+    // threads on the port the faulted pair released.
+    engine.record_listener_restart(crate::engine::IngestListener::Moq);
+    assert_eq!(
+        engine.moq_listener_health().restarts,
+        before_restarts + 1,
+        "the MoQ restart counter reports the replacement"
+    );
+    let restarted = MoqListener::configured(
+        MoqIngestConfig {
+            listen: addr,
+            ..certs.config(4)
+        },
+        engine.clone(),
+        server(&engine),
+    );
+    let (started, restarted_addr) = tokio::sync::oneshot::channel();
+    let restarted = tokio::spawn(restarted.run(Some(started)));
+    assert_eq!(
+        restarted_addr
+            .await
+            .expect("the replacement binds the old port"),
+        addr
+    );
+    let done = Arc::new(AtomicBool::new(false));
+    let publisher = tokio::task::spawn_blocking({
+        let done = done.clone();
+        move || publish_until(addr, done)
+    });
+    wait_for_media(
+        &engine,
+        "a publisher on the restarted listener never fed the input",
+    )
+    .await;
+    done.store(true, Ordering::Release);
+    publisher.await.unwrap();
+
+    engine.shutdown_listeners();
+    tokio::time::timeout(Duration::from_secs(5), restarted)
+        .await
+        .expect("the restarted listener's run returns once both threads joined")
+        .unwrap();
+    assert_eq!(
+        engine.running_os_thread_count(),
+        0,
+        "both restarted threads joined at shutdown"
+    );
+    assert!(
+        engine.drain_os_thread_handles().is_empty(),
+        "the restarted listener unregistered both joined threads"
+    );
 }
 
 /// A panic while serving one connection (injected in a publisher session
@@ -669,7 +825,11 @@ async fn a_publisher_feeds_a_moq_input_and_shutdown_joins_the_thread() {
 
     engine.shutdown_listeners();
     let threads = engine.drain_os_thread_handles();
-    assert_eq!(threads.len(), 1, "the listener registered its thread");
+    assert_eq!(
+        threads.len(),
+        2,
+        "the listener and origin each registered their thread"
+    );
     tokio::time::timeout(
         Duration::from_secs(5),
         tokio::task::spawn_blocking(move || {

@@ -7,7 +7,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::super::{HlsSegmenterContext, HlsSegmenterStart};
-use super::rendition::{AudioRenditionState, VideoRenditionState};
+use super::Fmp4SegmentSink;
+use super::rendition::{AudioRenditionState, MuxedRenditionState, VideoRenditionState};
 use super::store::Fmp4HlsStore;
 use crate::ingest_registry::IngestRegistry;
 use crate::stage_lifecycle::StageLifecycle;
@@ -25,6 +26,27 @@ pub(crate) async fn start_hls_fmp4_segmenter(
     cancel_token: CancellationToken,
     start: HlsSegmenterStart,
 ) {
+    start_hls_fmp4_segmenter_with_store(
+        pipeline_id,
+        store,
+        ring_buffer,
+        context,
+        cancel_token,
+        start,
+    )
+    .await;
+}
+
+pub(crate) async fn start_hls_fmp4_segmenter_with_store<S>(
+    pipeline_id: String,
+    store: Arc<S>,
+    ring_buffer: Arc<RingBuffer>,
+    context: HlsSegmenterContext,
+    cancel_token: CancellationToken,
+    start: HlsSegmenterStart,
+) where
+    S: Fmp4SegmentSink + 'static,
+{
     let hls_stage_key = start
         .planned_stage_key
         .clone()
@@ -63,15 +85,17 @@ pub(crate) async fn start_hls_fmp4_segmenter(
     }
 }
 
-async fn run_hls_fmp4_segmenter(
+async fn run_hls_fmp4_segmenter<S>(
     pipeline_id: String,
-    store: Arc<Fmp4HlsStore>,
+    store: Arc<S>,
     ring_buffer: Arc<RingBuffer>,
     context: HlsSegmenterContext,
     cancel_token: CancellationToken,
     start: HlsSegmenterStart,
     stage: (Arc<StageLifecycle>, Arc<StageMetrics>),
-) {
+) where
+    S: Fmp4SegmentSink + 'static,
+{
     let HlsSegmenterContext {
         ingests,
         stages,
@@ -122,21 +146,32 @@ async fn run_hls_fmp4_segmenter(
                             ).await else {
                                 break 'segmenter;
                             };
-                            let (audio, advertised) =
-                                bind_preview_audio_tracks(audio, audio_sequence_header.as_deref(), &pipeline_id);
-                            store.set_stream_metadata(Some(video.clone()), advertised);
-                            renditions = Some(Renditions {
-                                video: VideoRenditionState::new(&video, video_sequence_header.as_deref()),
+                            renditions = Some(Renditions::new(
+                                video,
+                                video_sequence_header.as_deref(),
                                 audio,
-                                segment_index: 0,
-                                clock: None,
-                            });
+                                audio_sequence_header.as_deref(),
+                                &pipeline_id,
+                                store.as_ref(),
+                            ));
                         }
                         let t0 = Instant::now();
-                        if let Some(state) = renditions.as_mut()
-                            && state.push(packet, &store, &pipeline_id, min_segment_ms)
-                        {
+                        let pushed = renditions
+                            .as_mut()
+                            .is_some_and(|state| state.push(
+                                packet,
+                                store.as_ref(),
+                                &pipeline_id,
+                                min_segment_ms,
+                            ));
+                        if pushed {
                             metrics.record_processing(t0.elapsed().as_micros() as u64);
+                        }
+                        if let Some(state) = renditions.as_mut() {
+                            let bytes = state.take_output_bytes();
+                            if bytes > 0 {
+                                metrics.record_out(bytes);
+                            }
                         }
                     }
                     tokio::task::yield_now().await;
@@ -147,7 +182,13 @@ async fn run_hls_fmp4_segmenter(
 
     // Cancellation during the metadata wait leaves no renditions to flush.
     if let Some(state) = renditions.as_mut() {
-        state.flush_final(&store, &pipeline_id);
+        let t0 = Instant::now();
+        state.flush_final(store.as_ref(), &pipeline_id);
+        metrics.record_processing(t0.elapsed().as_micros() as u64);
+        let bytes = state.take_output_bytes();
+        if bytes > 0 {
+            metrics.record_out(bytes);
+        }
     }
 
     stages
@@ -164,61 +205,220 @@ struct SegmentClock {
     start_pts_ms: i64,
 }
 
-struct Renditions {
-    video: VideoRenditionState,
-    audio: HashMap<u32, AudioRenditionState>,
+enum RenditionMode {
+    /// Preview: video and each alternate audio rendition have their own muxer
+    /// and playlist.
+    Split {
+        video: Box<VideoRenditionState>,
+        audio: HashMap<u32, AudioRenditionState>,
+    },
+    /// HLS PUT egress: one playlist, so video and the first AAC track share
+    /// one fMP4 muxer and segment.
+    Muxed(Box<MuxedRenditionState>),
+}
+
+pub(crate) struct Renditions {
+    mode: RenditionMode,
     segment_index: u64,
     clock: Option<SegmentClock>,
+    pending_audio_configs: HashMap<u32, Bytes>,
+    output_bytes: u64,
 }
 
 impl Renditions {
+    pub(crate) fn new<S: Fmp4SegmentSink + ?Sized>(
+        video: VideoMeta,
+        video_sequence_header: Option<&[u8]>,
+        audio_tracks: Vec<AudioMeta>,
+        audio_sequence_header: Option<&[u8]>,
+        pipeline_id: &str,
+        store: &S,
+    ) -> Self {
+        let (audio, advertised) =
+            bind_preview_audio_tracks(audio_tracks, audio_sequence_header, pipeline_id);
+        store.set_stream_metadata(Some(video.clone()), advertised);
+        Self {
+            mode: RenditionMode::Split {
+                video: Box::new(VideoRenditionState::new(&video, video_sequence_header)),
+                audio,
+            },
+            segment_index: 0,
+            clock: None,
+            pending_audio_configs: HashMap::new(),
+            output_bytes: 0,
+        }
+    }
+
+    pub(crate) fn new_muxed<S: Fmp4SegmentSink + ?Sized>(
+        video: VideoMeta,
+        video_sequence_header: Option<&[u8]>,
+        audio_tracks: Vec<AudioMeta>,
+        audio_sequence_header: Option<&[u8]>,
+        store: &S,
+    ) -> Self {
+        let selected_audio = audio_tracks
+            .into_iter()
+            .find(|track| track.codec.eq_ignore_ascii_case("aac"));
+        let advertised: Vec<AudioMeta> = selected_audio.iter().cloned().collect();
+        store.set_stream_metadata(Some(video.clone()), advertised);
+        let audio = selected_audio
+            .as_ref()
+            .map(|track| (track, audio_sequence_header));
+        Self {
+            mode: RenditionMode::Muxed(Box::new(MuxedRenditionState::new(
+                &video,
+                video_sequence_header,
+                audio,
+            ))),
+            segment_index: 0,
+            clock: None,
+            pending_audio_configs: HashMap::new(),
+            output_bytes: 0,
+        }
+    }
+
+    /// Bytes written to the store since the last call (init plus media for
+    /// every published segment).
+    pub(crate) fn take_output_bytes(&mut self) -> u64 {
+        std::mem::take(&mut self.output_bytes)
+    }
+
     /// Returns whether the packet reached a rendition, including mux errors.
-    fn push(
+    pub(crate) fn push<S: Fmp4SegmentSink + ?Sized>(
         &mut self,
         packet: &MediaPacket,
-        store: &Fmp4HlsStore,
+        store: &S,
         pipeline_id: &str,
         min_segment_ms: i64,
     ) -> bool {
-        if packet.media_type == MediaType::Video && packet.is_keyframe {
-            self.cut_at_keyframe(packet, store, pipeline_id, min_segment_ms);
-        }
-        let Some(clock) = &self.clock else {
+        let Some(zero_dts_ms) =
+            self.accept_packet_clock(packet, store, pipeline_id, min_segment_ms)
+        else {
             return false;
         };
-        if packet.dts < clock.zero_dts_ms {
+        if self.defer_audio_packet(packet) {
             return false;
         }
-        match packet.media_type {
-            MediaType::Video => {
-                if let Err(err) = self.video.push_packet(packet, clock.zero_dts_ms) {
-                    warn!(pipeline_id, %err, "dropping video packet from fmp4 preview");
-                }
-            }
-            MediaType::Audio => {
-                let Some(state) = self.audio.get_mut(&packet.track_index) else {
-                    return false;
-                };
-                if let Err(err) = state.push_packet(packet, clock.zero_dts_ms) {
-                    warn!(pipeline_id, track_index = packet.track_index, %err, "dropping audio packet from fmp4 preview");
-                }
-            }
-        }
-        true
+        self.push_to_rendition(packet, zero_dts_ms, pipeline_id)
     }
 
-    fn cut_at_keyframe(
+    fn accept_packet_clock<S: Fmp4SegmentSink + ?Sized>(
         &mut self,
         packet: &MediaPacket,
-        store: &Fmp4HlsStore,
+        store: &S,
         pipeline_id: &str,
         min_segment_ms: i64,
-    ) {
-        let Some(clock) = self.clock.as_mut() else {
+    ) -> Option<i64> {
+        let is_video_keyframe = packet.media_type == MediaType::Video && packet.is_keyframe;
+        let should_cut = if self.clock.is_none() {
+            if !is_video_keyframe {
+                return None;
+            }
             self.clock = Some(SegmentClock {
                 zero_dts_ms: packet.dts,
                 start_pts_ms: packet.pts,
             });
+            false
+        } else {
+            is_video_keyframe
+        };
+        let clock = self.clock.as_ref()?;
+        if packet.dts < clock.zero_dts_ms {
+            return None;
+        }
+        let zero_dts_ms = clock.zero_dts_ms;
+        if should_cut {
+            self.cut_at_keyframe(packet, store, pipeline_id, min_segment_ms);
+        }
+        Some(zero_dts_ms)
+    }
+
+    fn defer_audio_packet(&mut self, packet: &MediaPacket) -> bool {
+        if packet.media_type != MediaType::Audio {
+            return false;
+        }
+        let changes_config = self.audio_config_changes(packet);
+        if self.pending_audio_configs.contains_key(&packet.track_index) {
+            if changes_config {
+                self.record_pending_audio_config(packet);
+            }
+            return true;
+        }
+        if changes_config && self.has_buffered_audio(packet.track_index) {
+            self.record_pending_audio_config(packet);
+            return true;
+        }
+        false
+    }
+
+    fn record_pending_audio_config(&mut self, packet: &MediaPacket) {
+        self.pending_audio_configs
+            .insert(packet.track_index, packet.payload.clone());
+    }
+
+    fn audio_config_changes(&self, packet: &MediaPacket) -> bool {
+        match &self.mode {
+            RenditionMode::Split { audio, .. } => audio
+                .get(&packet.track_index)
+                .is_some_and(|state| state.aac_header_changes_config(packet)),
+            RenditionMode::Muxed(state) => state.aac_header_changes_config(packet),
+        }
+    }
+
+    fn has_buffered_audio(&self, track_index: u32) -> bool {
+        match &self.mode {
+            RenditionMode::Split { audio, .. } => audio
+                .get(&track_index)
+                .is_some_and(AudioRenditionState::has_buffered_samples),
+            RenditionMode::Muxed(state) => state.has_buffered_audio(),
+        }
+    }
+
+    fn apply_pending_audio_configs(&mut self, pipeline_id: &str) {
+        let mut pending: Vec<(u32, Bytes)> = self.pending_audio_configs.drain().collect();
+        pending.sort_by_key(|(track_index, _)| *track_index);
+        for (track_index, payload) in pending {
+            let result = match &mut self.mode {
+                RenditionMode::Split { audio, .. } => audio
+                    .get_mut(&track_index)
+                    .map_or(Ok(()), |state| state.apply_aac_header(&payload)),
+                RenditionMode::Muxed(state) => {
+                    state.apply_aac_header(track_index, &payload).map(|_| ())
+                }
+            };
+            if let Err(err) = result {
+                warn!(
+                    pipeline_id,
+                    track_index, %err, "failed to apply deferred AAC config"
+                );
+            }
+        }
+    }
+
+    fn push_to_rendition(
+        &mut self,
+        packet: &MediaPacket,
+        zero_dts_ms: i64,
+        pipeline_id: &str,
+    ) -> bool {
+        match &mut self.mode {
+            RenditionMode::Split { video, audio } => {
+                push_split_rendition(video.as_mut(), audio, packet, zero_dts_ms, pipeline_id)
+            }
+            RenditionMode::Muxed(state) => {
+                push_muxed_rendition(state.as_mut(), packet, zero_dts_ms, pipeline_id)
+            }
+        }
+    }
+
+    fn cut_at_keyframe<S: Fmp4SegmentSink + ?Sized>(
+        &mut self,
+        packet: &MediaPacket,
+        store: &S,
+        pipeline_id: &str,
+        min_segment_ms: i64,
+    ) {
+        let Some(clock) = self.clock.as_ref() else {
             return;
         };
         if packet.pts - clock.start_pts_ms < min_segment_ms {
@@ -226,39 +426,193 @@ impl Renditions {
         }
         let duration = segment_duration_secs(clock.start_pts_ms, packet.pts);
         let end = relative_to_hls_zero_ms(packet.dts, clock.zero_dts_ms);
-        if let Err(err) = self
-            .video
-            .flush_segment(store, self.segment_index, duration, Some(end))
-        {
-            warn!(pipeline_id, %err, "failed to flush video fmp4 segment");
-        }
-        for state in self.audio.values_mut() {
-            if let Err(err) = state.flush_segment(store, self.segment_index, duration) {
-                warn!(pipeline_id, %err, "failed to flush audio fmp4 segment");
-            }
-        }
+        self.flush_cut_segment(store, pipeline_id, duration, end);
         self.segment_index += 1;
-        clock.start_pts_ms = packet.pts;
+        if let Some(clock) = self.clock.as_mut() {
+            clock.start_pts_ms = packet.pts;
+        }
+        self.apply_pending_audio_configs(pipeline_id);
     }
 
-    fn flush_final(&mut self, store: &Fmp4HlsStore, pipeline_id: &str) {
-        if let Err(err) = self.video.flush_segment(
+    fn flush_cut_segment<S: Fmp4SegmentSink + ?Sized>(
+        &mut self,
+        store: &S,
+        pipeline_id: &str,
+        duration: f64,
+        end: i64,
+    ) {
+        let cut = CutFlush {
             store,
-            self.segment_index,
-            self.video.current_segment_duration_secs(),
-            None,
-        ) {
-            warn!(pipeline_id, %err, "failed to flush final video fmp4 segment");
-        }
-        for state in self.audio.values_mut() {
-            if let Err(err) = state.flush_segment(
-                store,
-                self.segment_index,
-                state.current_segment_duration_secs(),
-            ) {
-                warn!(pipeline_id, %err, "failed to flush final audio fmp4 segment");
+            pipeline_id,
+            segment_index: self.segment_index,
+            duration,
+            end,
+        };
+        let flushed = match &mut self.mode {
+            RenditionMode::Split { video, audio } => flush_split_cut(video.as_mut(), audio, &cut),
+            RenditionMode::Muxed(state) => flush_muxed_cut(state.as_mut(), &cut),
+        };
+        self.output_bytes = self.output_bytes.saturating_add(flushed);
+    }
+
+    pub(crate) fn flush_final<S: Fmp4SegmentSink + ?Sized>(
+        &mut self,
+        store: &S,
+        pipeline_id: &str,
+    ) {
+        let segment_index = self.segment_index;
+        let output_bytes = &mut self.output_bytes;
+        match &mut self.mode {
+            RenditionMode::Split { video, audio } => {
+                flush_split_final(
+                    video.as_mut(),
+                    audio,
+                    store,
+                    pipeline_id,
+                    segment_index,
+                    output_bytes,
+                );
+            }
+            RenditionMode::Muxed(state) => {
+                flush_muxed_final(
+                    state.as_mut(),
+                    store,
+                    pipeline_id,
+                    segment_index,
+                    output_bytes,
+                );
             }
         }
+    }
+}
+
+fn push_split_rendition(
+    video: &mut VideoRenditionState,
+    audio: &mut HashMap<u32, AudioRenditionState>,
+    packet: &MediaPacket,
+    zero_dts_ms: i64,
+    pipeline_id: &str,
+) -> bool {
+    match packet.media_type {
+        MediaType::Video => {
+            if let Err(err) = video.push_packet(packet, zero_dts_ms) {
+                warn!(pipeline_id, %err, "dropping video packet from fmp4");
+            }
+            true
+        }
+        MediaType::Audio => {
+            let Some(state) = audio.get_mut(&packet.track_index) else {
+                return false;
+            };
+            if let Err(err) = state.push_packet(packet, zero_dts_ms) {
+                warn!(pipeline_id, track_index = packet.track_index, %err, "dropping audio packet from fmp4");
+            }
+            true
+        }
+    }
+}
+
+fn push_muxed_rendition(
+    state: &mut MuxedRenditionState,
+    packet: &MediaPacket,
+    zero_dts_ms: i64,
+    pipeline_id: &str,
+) -> bool {
+    match state.push_packet(packet, zero_dts_ms) {
+        Ok(reached) => reached,
+        Err(err) => {
+            warn!(
+                pipeline_id,
+                media_type = ?packet.media_type,
+                track_index = packet.track_index,
+                %err,
+                "dropping packet from muxed fmp4"
+            );
+            true
+        }
+    }
+}
+
+struct CutFlush<'a, S: ?Sized> {
+    store: &'a S,
+    pipeline_id: &'a str,
+    segment_index: u64,
+    duration: f64,
+    end: i64,
+}
+
+fn flush_split_cut<S: Fmp4SegmentSink + ?Sized>(
+    video: &mut VideoRenditionState,
+    audio: &mut HashMap<u32, AudioRenditionState>,
+    cut: &CutFlush<'_, S>,
+) -> u64 {
+    let mut flushed = 0u64;
+    match video.flush_segment(cut.store, cut.segment_index, cut.duration, Some(cut.end)) {
+        Ok(bytes) => flushed = flushed.saturating_add(bytes),
+        Err(err) => warn!(cut.pipeline_id, %err, "failed to flush video fmp4 segment"),
+    }
+    for state in audio.values_mut() {
+        match state.flush_segment(cut.store, cut.segment_index, cut.duration) {
+            Ok(bytes) => flushed = flushed.saturating_add(bytes),
+            Err(err) => warn!(cut.pipeline_id, %err, "failed to flush audio fmp4 segment"),
+        }
+    }
+    flushed
+}
+
+fn flush_muxed_cut<S: Fmp4SegmentSink + ?Sized>(
+    state: &mut MuxedRenditionState,
+    cut: &CutFlush<'_, S>,
+) -> u64 {
+    match state.flush_segment(cut.store, cut.segment_index, cut.duration, Some(cut.end)) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            warn!(cut.pipeline_id, %err, "failed to flush muxed fmp4 segment");
+            0
+        }
+    }
+}
+
+fn flush_split_final<S: Fmp4SegmentSink + ?Sized>(
+    video: &mut VideoRenditionState,
+    audio: &mut HashMap<u32, AudioRenditionState>,
+    store: &S,
+    pipeline_id: &str,
+    segment_index: u64,
+    output_bytes: &mut u64,
+) {
+    match video.flush_segment(
+        store,
+        segment_index,
+        video.current_segment_duration_secs(),
+        None,
+    ) {
+        Ok(bytes) => *output_bytes = output_bytes.saturating_add(bytes),
+        Err(err) => warn!(pipeline_id, %err, "failed to flush final video fmp4 segment"),
+    }
+    for state in audio.values_mut() {
+        match state.flush_segment(store, segment_index, state.current_segment_duration_secs()) {
+            Ok(bytes) => *output_bytes = output_bytes.saturating_add(bytes),
+            Err(err) => warn!(pipeline_id, %err, "failed to flush final audio fmp4 segment"),
+        }
+    }
+}
+
+fn flush_muxed_final<S: Fmp4SegmentSink + ?Sized>(
+    state: &mut MuxedRenditionState,
+    store: &S,
+    pipeline_id: &str,
+    segment_index: u64,
+    output_bytes: &mut u64,
+) {
+    match state.flush_segment(
+        store,
+        segment_index,
+        state.current_segment_duration_secs(),
+        None,
+    ) {
+        Ok(bytes) => *output_bytes = output_bytes.saturating_add(bytes),
+        Err(err) => warn!(pipeline_id, %err, "failed to flush final muxed fmp4 segment"),
     }
 }
 
