@@ -131,6 +131,7 @@ mod tests {
         LogicalCallerStats::Direct(Box::new(ConnectionStats {
             sender: Some(sender(wire_srt_bytes_sent)),
             receiver: None,
+            timers: Default::default(),
         }))
     }
 
@@ -144,6 +145,7 @@ mod tests {
             connection: ConnectionStats {
                 sender: Some(sender(wire_srt_bytes_sent)),
                 receiver: None,
+                timers: Default::default(),
             },
         }
     }
@@ -173,6 +175,7 @@ mod tests {
                 ..SenderStats::default()
             }),
             receiver: None,
+            timers: Default::default(),
         }));
         let quality = sampler.sample(&first, t0).expect("sender stats present");
         assert_eq!(quality.mbps_send_rate, None, "first sample has no interval");
@@ -225,6 +228,7 @@ mod tests {
                 ..SenderStats::default()
             }),
             receiver: None,
+            timers: Default::default(),
         }));
         let quality = sampler
             .sample(&feedback, t0 + Duration::from_secs(1))
@@ -259,6 +263,7 @@ mod tests {
                     ..SenderStats::default()
                 }),
                 receiver: None,
+                timers: Default::default(),
             },
             ..leg(member_id, 0)
         };
@@ -289,6 +294,7 @@ mod tests {
                 connection: ConnectionStats {
                     sender: None,
                     receiver: None,
+                    timers: Default::default(),
                 },
                 ..leg(1, 0)
             }],

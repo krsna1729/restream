@@ -359,6 +359,7 @@ mod tests {
                 total_lost: 4,
                 ..ReceiverStats::default()
             }),
+            timers: Default::default(),
         }));
         let sample = sample_from_stats(&stats).expect("receiver stats present");
         assert_eq!(sample.occupancy_percent(), Some(30.0));
@@ -434,6 +435,7 @@ mod tests {
             connection: ConnectionStats {
                 sender: None,
                 receiver: Some(receiver(1_000_000, lost)),
+                timers: Default::default(),
             },
         };
         let stats = LogicalPeerStats::Group(Box::new(GroupConnectionStats {
@@ -501,6 +503,7 @@ mod tests {
                     tsbpd_delay_micros: 120_000,
                     ..ReceiverStats::default()
                 }),
+                timers: Default::default(),
             },
         };
         let stats = LogicalPeerStats::Group(Box::new(GroupConnectionStats {
@@ -574,6 +577,7 @@ mod tests {
                     connection: ConnectionStats {
                         sender: None,
                         receiver: Some(receiver(0, 0)),
+                        timers: Default::default(),
                     },
                 },
                 GroupLegStats {
@@ -585,6 +589,7 @@ mod tests {
                     connection: ConnectionStats {
                         sender: None,
                         receiver: None,
+                        timers: Default::default(),
                     },
                 },
             ],
