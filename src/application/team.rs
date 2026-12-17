@@ -58,8 +58,30 @@ fn is_share_links(path: &str) -> bool {
         || (path.starts_with("/api/v1/pipelines/") && path.ends_with("/share-links"))
 }
 
-/// Paths whose reads expose secrets (stream keys, destination URLs,
-/// notification targets) or the team itself.
+/// Deleting a destination removes its URL and stream key with it, so the
+/// direct route matches the agent plane's `removeOutput` approval role.
+fn is_output_delete(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/pipelines/") else {
+        return false;
+    };
+    let Some((pipeline_id, output_id)) = rest.split_once("/outputs/") else {
+        return false;
+    };
+    !pipeline_id.is_empty() && !output_id.is_empty() && !output_id.contains('/')
+}
+
+/// Deleting a pipeline cascades its destinations and inputs (and their URLs
+/// and keys), so it needs the same admin approval as one output deletion.
+fn is_pipeline_delete(path: &str) -> bool {
+    let Some(pipeline_id) = path.strip_prefix("/api/v1/pipelines/") else {
+        return false;
+    };
+    !pipeline_id.is_empty() && !pipeline_id.contains('/')
+}
+
+/// Routes whose reads need more than the viewer role: settings and stream
+/// keys carry server-wide credentials, while notification targets, share
+/// links, security, users and audit are admin surfaces.
 fn read_role(path: &str) -> Role {
     if path.starts_with("/api/v1/notifications/push/") {
         Role::Viewer
@@ -80,8 +102,8 @@ fn read_role(path: &str) -> Role {
 /// The least role a request needs. Reads need a viewer (except the secret
 /// and team reads above); a session's own auth actions and push
 /// subscriptions need only a session; settings, security, custom encodings,
-/// notification channels and the team need an admin; every other change
-/// needs an operator.
+/// notification channels, the team and deleting an output need an admin;
+/// every other change needs an operator.
 pub fn required_role(method: &str, path: &str) -> Role {
     if matches!(method, "GET" | "HEAD" | "OPTIONS") {
         return read_role(path);
@@ -90,6 +112,9 @@ pub fn required_role(method: &str, path: &str) -> Role {
     // subscriptions need only a session.
     if path.starts_with("/api/v1/auth/") || path.starts_with("/api/v1/notifications/push/") {
         return Role::Viewer;
+    }
+    if method == "DELETE" && (is_output_delete(path) || is_pipeline_delete(path)) {
+        return Role::Admin;
     }
     if path == "/api/v1/settings"
         || is_share_links(path)
@@ -153,6 +178,9 @@ mod tests {
                 "/api/v1/pipelines/p/outputs/o/start",
                 Role::Operator,
             ),
+            ("DELETE", "/api/v1/pipelines/p/outputs/o", Role::Admin),
+            ("PATCH", "/api/v1/pipelines/p/outputs/o", Role::Operator),
+            ("DELETE", "/api/v1/pipelines/p", Role::Admin),
             ("PATCH", "/api/v1/pipelines/p", Role::Operator),
             ("DELETE", "/api/v1/media/a.mp4", Role::Operator),
             ("PATCH", "/api/v1/settings", Role::Admin),

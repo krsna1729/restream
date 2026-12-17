@@ -28,6 +28,7 @@ impl AppState {
         &self,
         since: Option<String>,
         tx: tokio::sync::mpsc::Sender<String>,
+        hide_secrets: bool,
     ) {
         let hub = self.runtime_state.clone();
         // Subscribe before reading history, so no delta falls between them.
@@ -48,15 +49,19 @@ impl AppState {
                             .unwrap_or(0);
                         for delta in deltas {
                             through = delta.revision;
-                            if tx.send(delta_frame(&delta)).await.is_err() {
+                            if tx
+                                .send(delta_frame_for_viewer(&delta, hide_secrets))
+                                .await
+                                .is_err()
+                            {
                                 return;
                             }
                         }
                         through
                     }
-                    Since::Resync => send_snapshot(&hub, &tx).await,
+                    Since::Resync => send_snapshot(&hub, &tx, hide_secrets).await,
                 },
-                None => send_snapshot(&hub, &tx).await,
+                None => send_snapshot(&hub, &tx, hide_secrets).await,
             };
             if sent_through == u64::MAX {
                 return;
@@ -72,13 +77,17 @@ impl AppState {
                                 continue;
                             }
                             sent_through = delta.revision;
-                            if tx.send(delta_frame(&delta)).await.is_err() {
+                            if tx
+                                .send(delta_frame_for_viewer(&delta, hide_secrets))
+                                .await
+                                .is_err()
+                            {
                                 return;
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             // Missed deltas: start the client over from now.
-                            sent_through = send_snapshot(&hub, &tx).await;
+                            sent_through = send_snapshot(&hub, &tx, hide_secrets).await;
                             if sent_through == u64::MAX {
                                 return;
                             }
@@ -130,15 +139,29 @@ fn delta_frame(delta: &StateDelta) -> String {
     )
 }
 
+fn delta_frame_for_viewer(delta: &StateDelta, hide_secrets: bool) -> String {
+    if !hide_secrets {
+        return delta_frame(delta);
+    }
+    let mut redacted = delta.clone();
+    redacted.hide_secrets_from_viewer();
+    delta_frame(&redacted)
+}
+
 /// Sends the current snapshot; returns its revision, or `u64::MAX` when the
 /// client is gone.
 async fn send_snapshot(
     hub: &crate::application::runtime_state::hub::StateHub,
     tx: &tokio::sync::mpsc::Sender<String>,
+    hide_secrets: bool,
 ) -> u64 {
-    let snapshot = hub.snapshot().await;
+    let mut snapshot = hub.snapshot().await;
+    if hide_secrets {
+        snapshot.hide_secrets_from_viewer();
+    }
+    let revision = snapshot.revision;
     match tx.send(snapshot_frame(&snapshot)).await {
-        Ok(()) => snapshot.revision,
+        Ok(()) => revision,
         Err(_) => u64::MAX,
     }
 }

@@ -20,6 +20,11 @@ use restream_engine::hls_ingest::test_support::{
 };
 use restream_engine::hls_ingest::{HlsIngest, HlsIngestLimits};
 
+/// Basic auth verification uses a process-wide KDF permit; serialize the
+/// tests that exercise it so parallel test threads do not observe `503`
+/// credential-verification busy responses.
+static BASIC_PUSH_AUTH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A fresh password per call, so no credential is a literal in source.
 fn random_password() -> String {
     use std::hash::{BuildHasher, Hasher};
@@ -192,11 +197,13 @@ async fn hls_push_basic_rejects_before_polling_body_including_delete() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tower::ServiceExt;
 
+    let _basic_auth = BASIC_PUSH_AUTH_TEST_LOCK.lock().await;
     let (engine, ingest) = test_ingest(HlsIngestLimits::default());
     let password = random_password();
     let bearer = format!("Bearer {password}");
     let (_inputs, catalog) = catalog(basic_auth(&password).await).await;
     let app = crate::api::create_hls_ingest_router(ingest, catalog);
+    let mut request_index = 0u8;
     for method in [Method::PUT, Method::POST, Method::DELETE] {
         for authorization in [
             None,
@@ -213,9 +220,15 @@ async fn hls_push_basic_rejects_before_polling_body_including_delete() {
                     b"must not read",
                 ))))
             }));
+            request_index += 1;
+            let ip = std::net::Ipv4Addr::new(198, 51, 100, request_index);
             let mut request = Request::builder()
                 .method(method.clone())
-                .uri(format!("/ingest/hls/{STREAM_KEY}/index0.ts"));
+                .uri(format!("/ingest/hls/{STREAM_KEY}/index0.ts"))
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+                    std::net::IpAddr::V4(ip),
+                    40_000,
+                )));
             if let Some(value) = authorization {
                 request = request.header("authorization", value);
             }
@@ -238,6 +251,7 @@ async fn hls_push_basic_rejects_before_polling_body_including_delete() {
 
 #[tokio::test]
 async fn hls_push_basic_real_http_accepts_and_observes_replace_clear() {
+    let _basic_auth = BASIC_PUSH_AUTH_TEST_LOCK.lock().await;
     let password = random_password();
     let server = serve_with_auth(HlsIngestLimits::default(), basic_auth(&password).await).await;
     let client = restream_http::client();
@@ -321,6 +335,7 @@ async fn hls_push_basic_real_http_accepts_and_observes_replace_clear() {
 #[tokio::test]
 async fn hls_push_basic_bounds_headers_and_refuses_ambiguous_authorization() {
     use axum::http::{HeaderMap, HeaderValue};
+    let _basic_auth = BASIC_PUSH_AUTH_TEST_LOCK.lock().await;
     let auth = basic_auth(&random_password()).await;
     let oversized = format!("Basic {}", "A".repeat(super::MAX_BASIC_HEADER));
     let mut headers = HeaderMap::new();
@@ -585,5 +600,189 @@ async fn a_trickling_body_hits_the_whole_body_deadline() {
         started.elapsed() >= Duration::from_millis(1_100),
         "answered after {:?}, before the 1.2 s body deadline",
         started.elapsed()
+    );
+}
+
+async fn rate_limited_hls_router(
+    auth: PushAuth,
+    failure_limit: i64,
+) -> (
+    axum::Router,
+    Arc<restream_engine::security::IngestSecurityService>,
+) {
+    use restream_domain::domain::ingest_security::IngestSecurityConfig;
+
+    let pool = db::create_pool("sqlite::memory:").await.unwrap();
+    db::setup_database_schema(&pool).await.unwrap();
+    db::create_pipeline(&pool, PIPELINE_ID, "HLS", "unused-primary", None, None)
+        .await
+        .unwrap();
+    db::create_pipeline_input(
+        &pool,
+        INPUT_ID,
+        PIPELINE_ID,
+        "Publisher",
+        STREAM_KEY,
+        &source_with_auth(auth),
+    )
+    .await
+    .unwrap();
+    let catalog = CatalogAuth::new(DeadlineDb::api(pool));
+    catalog.load().await.unwrap();
+    let security = Arc::new(restream_engine::security::IngestSecurityService::new(
+        IngestSecurityConfig {
+            failure_limit,
+            failure_window_ms: 60_000,
+            ban_ms: 60_000,
+            tracked_ip_limit: 100,
+        },
+    ));
+    let access = Arc::new(
+        crate::application::catalog_auth::CatalogIngestAuthenticator::new(
+            catalog.clone(),
+            security.clone(),
+        ),
+    );
+    let ingest = HlsIngest::new(
+        Arc::new(MediaEngine::new()),
+        access,
+        security.clone(),
+        HlsIngestLimits::default(),
+        restream_engine::hls_pull::spawn,
+    );
+    let app = crate::api::create_hls_ingest_router(ingest, catalog);
+    (app, security)
+}
+
+fn hls_delete_request(
+    ip: &str,
+    authorization: Option<&str>,
+) -> axum::http::Request<axum::body::Body> {
+    let mut builder = axum::http::Request::builder()
+        .method("DELETE")
+        .uri(format!("/ingest/hls/{STREAM_KEY}/index0.ts"))
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+            ip.parse().unwrap(),
+            40_000,
+        )));
+    if let Some(value) = authorization {
+        builder = builder.header("authorization", value);
+    }
+    builder.body(axum::body::Body::empty()).unwrap()
+}
+
+fn hls_publish_failures(
+    security: &restream_engine::security::IngestSecurityService,
+    ip: &str,
+) -> usize {
+    security
+        .snapshots()
+        .into_iter()
+        .find(|snapshot| snapshot.scope == "hls-publish" && snapshot.ip == ip)
+        .map_or(0, |snapshot| snapshot.failure_count)
+}
+
+#[tokio::test]
+async fn hls_push_basic_failures_count_until_both_factors_pass_and_ban() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use tower::ServiceExt as _;
+
+    let _basic_auth = BASIC_PUSH_AUTH_TEST_LOCK.lock().await;
+    let password = random_password();
+    let (app, security) = rate_limited_hls_router(basic_auth(&password).await, 3).await;
+    let ip = "198.51.100.23";
+    let wrong = format!("Basic {}", STANDARD.encode("encoder:wrong"));
+    let good = format!("Basic {}", STANDARD.encode(format!("encoder:{password}")));
+
+    let first = app
+        .clone()
+        .oneshot(hls_delete_request(ip, Some(&wrong)))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(hls_publish_failures(&security, ip), 1);
+
+    // The valid stream key must not clear the failure count before the
+    // missing Basic credential is checked.
+    let missing = app
+        .clone()
+        .oneshot(hls_delete_request(ip, None))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(hls_publish_failures(&security, ip), 2);
+
+    // Both factors pass: the failure state clears.
+    let accepted = app
+        .clone()
+        .oneshot(hls_delete_request(ip, Some(&good)))
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
+    assert_eq!(hls_publish_failures(&security, ip), 0);
+
+    for expected in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+    ] {
+        let response = app
+            .clone()
+            .oneshot(hls_delete_request(ip, Some(&wrong)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    assert_eq!(hls_publish_failures(&security, ip), 3);
+
+    let banned = app
+        .oneshot(hls_delete_request(ip, Some(&good)))
+        .await
+        .unwrap();
+    assert_eq!(
+        banned.status(),
+        StatusCode::FORBIDDEN,
+        "the ban holds even for valid credentials until it expires"
+    );
+}
+
+#[tokio::test]
+async fn hls_push_basic_failures_count_from_loopback_proxy() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use tower::ServiceExt as _;
+
+    let _basic_auth = BASIC_PUSH_AUTH_TEST_LOCK.lock().await;
+    let password = random_password();
+    let (app, security) = rate_limited_hls_router(basic_auth(&password).await, 2).await;
+    let ip = "127.0.0.1";
+    let wrong = format!("Basic {}", STANDARD.encode("encoder:wrong"));
+    let good = format!("Basic {}", STANDARD.encode(format!("encoder:{password}")));
+
+    let first = app
+        .clone()
+        .oneshot(hls_delete_request(ip, Some(&wrong)))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(hls_publish_failures(&security, ip), 1);
+
+    let second = app
+        .clone()
+        .oneshot(hls_delete_request(ip, Some(&wrong)))
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::FORBIDDEN);
+    assert_eq!(hls_publish_failures(&security, ip), 2);
+
+    let banned = app
+        .oneshot(hls_delete_request(ip, Some(&good)))
+        .await
+        .unwrap();
+    assert_eq!(
+        banned.status(),
+        StatusCode::FORBIDDEN,
+        "a loopback TLS proxy cannot bypass the HLS publish ban"
     );
 }

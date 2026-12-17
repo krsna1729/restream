@@ -40,8 +40,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use self::fetch::{
-    AuthScope, FetchError, RequestAuth, build_client, fetch_small, host_refused, log_url,
-    pump_body, send, source_resolves_private, variant_expired,
+    AuthScope, FetchError, RequestAuth, build_client, fetch_small, log_url, pump_body, send,
+    source_resolves_private, variant_expired,
 };
 use self::namespace::{Prepared, parse_and_prepare};
 use crate::engine::MediaEngine;
@@ -53,6 +53,7 @@ use crate::hls_ingest::{
 };
 pub use crate::hls_ingest::{HlsPullTask, PullEnd, PullIdentity, PullSource};
 use crate::ingest_auth::AuthenticatedPipeline;
+use crate::net_guard::host_refused;
 use restream_domain::domain::pipeline_input::VariantRule;
 
 mod audio;

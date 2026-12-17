@@ -81,10 +81,11 @@ pub(super) async fn audit(
 
 /// Enforces [`required_role`] on every authenticated API request and audits
 /// each change. Missing credentials or failed principal lookups fail closed.
-/// Reads any session may make skip the principal lookup entirely.
+/// Every admitted request carries its [`Principal`] to the handler, so a read
+/// can redact fields according to the session's effective role.
 pub async fn authorize_and_audit(
     State(state): State<Arc<AppState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
@@ -99,9 +100,6 @@ pub async fn authorize_and_audit(
     }
     let method = request.method().clone();
     let needed = required_role(method.as_str(), &path);
-    if needed == Role::Viewer && is_read(&method) {
-        return next.run(request).await;
-    }
     let principal = match session_principal(&state, request.headers()).await {
         Ok((_, principal)) => principal,
         Err(response) => return response,
@@ -111,9 +109,11 @@ pub async fn authorize_and_audit(
         return if acting < needed {
             forbidden(needed, acting)
         } else {
+            request.extensions_mut().insert(principal);
             next.run(request).await
         };
     }
+    request.extensions_mut().insert(principal.clone());
     state
         .complete_mutation(move |state| async move {
             if acting < needed {

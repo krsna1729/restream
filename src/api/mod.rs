@@ -29,6 +29,7 @@ pub mod outputs;
 pub mod pipeline_inputs;
 pub mod pipeline_observability;
 pub mod pipelines;
+mod redaction;
 pub mod router;
 pub mod runtime_state;
 pub(crate) mod runtime_views;

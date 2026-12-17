@@ -4,7 +4,7 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use crate::api::view_models;
 use crate::application::services::file_ingest_service::FileIngestConfigInput;
+use crate::application::team::Principal;
 
 use super::error::ApiError;
 use super::state::{
@@ -167,6 +168,7 @@ pub async fn apply_pipeline_file_ingest_payload(
 /// pipeline.
 pub async fn pipeline_file_ingest_get_handler(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     Path(pipeline_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -177,7 +179,15 @@ pub async fn pipeline_file_ingest_get_handler(
     let pipeline = state.file_ingest_pipeline(&pipeline_id).await?;
     let file_ingest_state = state.file_ingest_state(&pipeline).await?;
 
-    Ok(file_ingest_state_response(file_ingest_state))
+    Ok(Json(super::redaction::for_principal(
+        &principal,
+        view_models::file_ingest_response(
+            file_ingest_state.ingest,
+            file_ingest_state.running,
+            file_ingest_state.now_playing,
+        ),
+    ))
+    .into_response())
 }
 
 /// Persists the file-ingest configuration for one pipeline after validating

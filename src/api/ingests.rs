@@ -4,7 +4,7 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -12,6 +12,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 use crate::application::services::{ServiceError, file_ingest_service::FileIngestStartError};
+use crate::application::team::Principal;
 
 use super::NormalizedIngestPayload;
 use super::error::ApiError;
@@ -140,6 +141,7 @@ fn map_stop_ingest_error(error: ServiceError) -> Response {
 /// runtime-running flag from the media engine.
 pub async fn ingests_get_handler(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     if let Some(response) = require_authenticated(&state, &headers).await {
@@ -152,7 +154,11 @@ pub async fn ingests_get_handler(
         let running = state.is_file_ingest_running(&i.id).await;
         res.push(ingest_response(&i, running));
     }
-    Ok(Json(res).into_response())
+    Ok(Json(super::redaction::for_principal(
+        &principal,
+        serde_json::Value::Array(res),
+    ))
+    .into_response())
 }
 
 /// Creates one persisted file ingest after normalizing the API payload into the

@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use url::{Host, Url};
 
 /// Evaluations an alert must hold (present or absent) before it changes.
 pub const CONFIRM_TICKS: u8 = 2;
@@ -432,25 +433,33 @@ pub fn valid_channel_target(target: &str) -> bool {
             .is_some_and(|host| !host.is_empty())
 }
 
-/// A browser push endpoint: HTTPS on a named host. Any member may register
-/// one, so the engine never posts to an address literal or a local name
-/// on their behalf.
-pub fn valid_push_endpoint(endpoint: &str) -> bool {
-    let Some(rest) = endpoint.strip_prefix("https://") else {
-        return false;
+/// A browser push endpoint: HTTPS on a named public host. Any member may
+/// register one, so the engine never posts to an address literal, a local
+/// name, or a host that resolves into a private, loopback, link-local or
+/// metadata range on their behalf. The URL parser normalizes alternate IPv4
+/// encodings (`127.1`, decimal or hex) into an address literal, which the
+/// named-host rule then refuses.
+pub fn valid_push_endpoint_url(endpoint: &str) -> Option<Url> {
+    let url = Url::parse(endpoint).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let Some(Host::Domain(host)) = url.host() else {
+        return None;
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let host = host.split(':').next().unwrap_or("");
-    !host.is_empty()
-        && !host.starts_with('[')
-        && host.contains('.')
-        && host.parse::<std::net::Ipv4Addr>().is_err()
-        && !host.eq_ignore_ascii_case("localhost")
-        && !host.to_ascii_lowercase().ends_with(".localhost")
-        && !host.to_ascii_lowercase().ends_with(".local")
+    let host = host.to_ascii_lowercase();
+    if host.is_empty() || !host.contains('.') || host.ends_with('.') || host.ends_with(".local") {
+        return None;
+    }
+    if restream_engine::net_guard::host_refused(&url) {
+        return None;
+    }
+    Some(url)
+}
+
+/// Whether `endpoint` is a browser push endpoint on a named public host.
+pub fn valid_push_endpoint(endpoint: &str) -> bool {
+    valid_push_endpoint_url(endpoint).is_some()
 }
 
 #[cfg(test)]

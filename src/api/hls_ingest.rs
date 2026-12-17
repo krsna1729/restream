@@ -217,8 +217,27 @@ async fn authorize_push(
         }
         _ => return Err(StatusCode::FORBIDDEN.into_response()),
     };
-    require_push_auth(auth, headers).await?;
-    Ok(pipeline)
+    match require_push_auth(auth, headers).await {
+        Ok(()) => {
+            state.ingest.record_push_auth_success(client_ip);
+            Ok(pipeline)
+        }
+        // Missing or invalid credentials are the second factor: count them
+        // against the same HLS publish ban as a wrong stream key. A busy KDF
+        // permit is not a credential failure and is answered as retry-later.
+        Err(response) if response.status() == StatusCode::UNAUTHORIZED => {
+            if state.ingest.record_push_auth_failure(client_ip) {
+                Err((
+                    StatusCode::FORBIDDEN,
+                    "too many failed HLS push credentials",
+                )
+                    .into_response())
+            } else {
+                Err(response)
+            }
+        }
+        Err(response) => Err(response),
+    }
 }
 
 /// Reads the request body into the object, within the idle floor per frame

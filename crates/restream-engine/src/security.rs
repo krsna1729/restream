@@ -45,7 +45,10 @@ impl RateLimitScope {
     }
 
     fn exempts_loopback(self) -> bool {
-        !matches!(self, Self::DashboardLogin)
+        // HLS publish arrives over the HTTP listener, which is commonly bound
+        // to loopback behind a TLS reverse proxy; counting those failures is
+        // required for brute-force protection to work there.
+        !matches!(self, Self::DashboardLogin | Self::HlsPublish)
     }
 }
 
@@ -475,6 +478,29 @@ mod tests {
                 .is_some()
         );
         assert!(svc.is_ip_banned("127.0.0.1").is_none());
+    }
+
+    #[test]
+    fn hls_publish_does_not_exempt_loopback() {
+        let cfg = IngestSecurityConfig {
+            failure_limit: 2,
+            failure_window_ms: 60_000,
+            ban_ms: 10_000,
+            tracked_ip_limit: 1000,
+        };
+        let svc = IngestSecurityService::new(cfg);
+
+        assert!(!svc.record_failure_for(RateLimitScope::HlsPublish, "127.0.0.1"));
+        assert!(svc.record_failure_for(RateLimitScope::HlsPublish, "127.0.0.1"));
+        assert!(
+            svc.is_ip_banned_for(RateLimitScope::HlsPublish, "127.0.0.1")
+                .is_some()
+        );
+        svc.record_success_for(RateLimitScope::HlsPublish, "127.0.0.1");
+        assert!(
+            svc.is_ip_banned_for(RateLimitScope::HlsPublish, "127.0.0.1")
+                .is_none()
+        );
     }
 
     #[test]

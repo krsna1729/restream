@@ -44,7 +44,7 @@ export function GoLive(props: { live: LiveSnapshot; pipelineId: string; inputs: 
   const ready = passed === checks.length;
   const [open, setOpen] = useState<boolean | null>(null);
   const expanded = open ?? !ready;
-  const keyed = (props.inputs ?? []).filter((input) => input.kind === "keyed" && input.ingestUrls);
+  const keyed = (props.inputs ?? []).filter((input) => input.kind === "keyed");
   return (
     <Panel
       id="go-live"
@@ -84,8 +84,11 @@ function EncoderSetup(props: { inputs: readonly PipelineInput[] }) {
   const [inputId, setInputId] = useState(props.inputs[0]?.id ?? "");
   const [reveal, setReveal] = useState(false);
   const input = props.inputs.find((candidate) => candidate.id === inputId) ?? props.inputs[0];
-  if (!input?.ingestUrls) {
+  if (!input) {
     return <p className="text-sm text-base-content/70">This pipeline takes no pushes: its sources pull or play files.</p>;
+  }
+  if (!input.ingestUrls) {
+    return <p className="text-sm text-base-content/70">Publishing details are hidden for your role.</p>;
   }
   const rtmp = input.ingestUrls.rtmp ? encoderFields(input.ingestUrls.rtmp) : null;
   // The key rides in every URL (RTMP path, SRT streamid): hidden in all

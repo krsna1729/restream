@@ -62,7 +62,7 @@ async fn a_name_that_resolves_to_a_private_address_is_refused_before_any_request
 async fn a_source_named_into_a_private_range_is_a_private_pull() {
     let url = Url::parse("http://localhost:9/live/index.m3u8").unwrap();
     assert!(super::super::fetch::source_resolves_private(&shared(), &url).await);
-    let public = Url::parse("http://192.0.2.1/live/index.m3u8").unwrap();
+    let public = Url::parse("http://93.184.216.34/live/index.m3u8").unwrap();
     assert!(
         !super::super::fetch::source_resolves_private(&shared(), &public).await,
         "a literal is judged by the literal guard, not resolved"

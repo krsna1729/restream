@@ -78,7 +78,10 @@ export function channelState(output: OutputState): ChannelState {
 }
 
 /** Every output as a channel, with its platform from the stored URL. */
-export function buildChannels(state: RuntimeState, urls: ReadonlyMap<string, string>): Channel[] {
+export function buildChannels(
+  state: RuntimeState,
+  urls: ReadonlyMap<string, string | null | undefined>,
+): Channel[] {
   const names = new Map(state.pipelines.map((pipeline) => [pipeline.id, pipeline.name]));
   return state.outputs.map((output) => ({
     output,

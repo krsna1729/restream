@@ -20,8 +20,24 @@ const PUSH_TTL_SECONDS: &str = "3600";
 
 pub struct HttpNotifyTransport {
     client: reqwest::Client,
+    /// Push endpoints are member-supplied: unlike admin-configured webhook
+    /// channels, they cannot target private addresses or resolve to them.
+    push_client: Result<reqwest::Client, String>,
     db: DeadlineDb,
     vapid: OnceCell<VapidKey>,
+}
+
+fn build_push_client() -> Result<reqwest::Client, String> {
+    restream_http::client_builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(std::sync::Arc::new(
+            restream_engine::net_guard::GuardedResolver::public_only(),
+        ))
+        .user_agent(concat!("restream/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|error| error.to_string())
 }
 
 impl HttpNotifyTransport {
@@ -36,6 +52,7 @@ impl HttpNotifyTransport {
             .unwrap_or_else(|_| restream_http::client());
         Self {
             client,
+            push_client: build_push_client(),
             db,
             vapid: OnceCell::new(),
         }
@@ -129,6 +146,15 @@ impl NotifyTransport for HttpNotifyTransport {
         subject: &'a str,
     ) -> PostFuture<'a> {
         Box::pin(async move {
+            if !crate::application::notify::valid_push_endpoint(&subscription.endpoint) {
+                return failed("the subscription's push endpoint must be a public HTTPS URL");
+            }
+            let client = match &self.push_client {
+                Ok(client) => client,
+                Err(error) => {
+                    return failed(format!("the guarded push client is unavailable: {error}"));
+                }
+            };
             let vapid = match self.vapid().await {
                 Ok(vapid) => vapid,
                 Err(error) => return failed(format!("VAPID key: {error}")),
@@ -151,8 +177,7 @@ impl NotifyTransport for HttpNotifyTransport {
                 Ok(authorization) => authorization,
                 Err(error) => return failed(error.0),
             };
-            let request = self
-                .client
+            let request = client
                 .post(&subscription.endpoint)
                 .header(reqwest::header::AUTHORIZATION, authorization)
                 .header(reqwest::header::CONTENT_ENCODING, "aes128gcm")

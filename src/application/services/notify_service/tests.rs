@@ -72,10 +72,17 @@ impl NotifyTransport for Scripted {
 }
 
 async fn service(transport: Arc<Scripted>) -> NotifyService {
+    service_with_push_host(transport, None).await
+}
+
+async fn service_with_push_host(transport: Arc<Scripted>, private: Option<bool>) -> NotifyService {
     let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
     crate::db::setup_database_schema(&pool).await.unwrap();
-    NotifyService::new(crate::db::DeadlineDb::api(pool.clone()), transport)
-        .with_retry_delays(vec![0, 0])
+    let notify = NotifyService::new(crate::db::DeadlineDb::api(pool.clone()), transport)
+        .with_retry_delays(vec![0, 0]);
+    notify.with_push_host_check(Arc::new(move |_host, _port| {
+        Box::pin(async move { private })
+    }))
 }
 
 fn draft(kind: ChannelKind, min_severity: NotifySeverity) -> ChannelDraft {
@@ -268,15 +275,31 @@ async fn a_gone_browser_is_unsubscribed_and_urgency_follows_severity() {
 #[tokio::test]
 async fn subscriptions_are_checked_and_owned() {
     let notify = service(Scripted::new(&[200])).await;
+    for bad in [
+        "https://127.0.0.1/x",
+        "https://localhost./x",
+        "https://127.1/x",
+        "http://push.example.com/a",
+    ] {
+        assert!(
+            notify
+                .subscribe(subscription("s1", bad, NotifySeverity::Warning))
+                .await
+                .is_err(),
+            "{bad}"
+        );
+    }
+    let private = service_with_push_host(Scripted::new(&[200]), Some(true)).await;
     assert!(
-        notify
+        private
             .subscribe(subscription(
                 "s1",
-                "https://127.0.0.1/x",
+                "https://push.example.com/a",
                 NotifySeverity::Warning
             ))
             .await
-            .is_err()
+            .is_err(),
+        "a public-looking name resolving private is refused"
     );
     notify
         .subscribe(subscription(

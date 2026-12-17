@@ -4,7 +4,7 @@
 
 use super::*;
 use restream_domain::domain::ingest_security::IngestSecurityConfig;
-use restream_domain::domain::pipeline_input::PipelineInputSource;
+use restream_domain::domain::pipeline_input::{PipelineInputSource, PushAuth};
 use sqlx::SqlitePool;
 use std::sync::atomic::AtomicUsize;
 
@@ -261,6 +261,35 @@ async fn each_publish_mode_counts_failures_under_its_own_scope_and_clears_them()
             "{mode:?}: an accepted key clears the client's failures"
         );
     }
+}
+
+/// An HLS input with Basic push auth has a second factor: a valid stream key
+/// alone must not clear the client's failure count before that factor passes.
+#[tokio::test]
+async fn hls_basic_input_keeps_failures_until_the_second_factor_passes() {
+    let (pool, catalog) = seeded_catalog("live").await;
+    let source = PipelineInputSource {
+        push_auth: PushAuth::Basic {
+            username: "encoder".into(),
+            password_hash: "hash".into(),
+        },
+        ..PipelineInputSource::keyed()
+    };
+    db::update_pipeline_input(&pool, PIPELINE_ID, PRIMARY_ID, "Primary", true, &source)
+        .await
+        .unwrap()
+        .unwrap();
+    let (auth, security) = load_authenticator(catalog).await;
+    let ip = "10.0.0.6";
+    assert!(!security.record_failure_for(RateLimitScope::HlsPublish, ip));
+
+    admit(&auth, PipelineAccessMode::HlsPublish, "live", ip).unwrap();
+
+    assert_eq!(
+        security.snapshots().len(),
+        1,
+        "the stream-key factor must not clear the failure state"
+    );
 }
 
 #[tokio::test]
