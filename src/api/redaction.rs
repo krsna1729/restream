@@ -101,16 +101,19 @@ mod tests {
 
         let viewer = for_principal(&principal(Role::Viewer, None), value.clone());
         let serialized = viewer.to_string();
-        for secret in [
+        for (index, secret) in [
             "sk_secret",
             "dest_secret",
             "srt-passphrase-secret",
             "passphrase=secret",
             "streamid=cam",
-        ] {
+        ]
+        .iter()
+        .enumerate()
+        {
             assert!(
                 !serialized.contains(secret),
-                "leaked {secret}: {serialized}"
+                "viewer payload leaked secret #{index}"
             );
         }
         assert_eq!(viewer["streamKey"], Value::Null);
@@ -302,16 +305,19 @@ mod route_tests {
 
     fn assert_no_secrets(value: &Value) {
         let text = value.to_string();
-        for secret in [
+        for (index, secret) in [
             PIPELINE_SECRET,
             PULL_SECRET,
             ORIGIN_TOKEN,
             DEST_SECRET,
             MONITOR_SECRET,
-        ] {
+        ]
+        .iter()
+        .enumerate()
+        {
             assert!(
                 !text.contains(secret),
-                "viewer response leaked {secret}: {text}"
+                "viewer response leaked secret #{index}"
             );
         }
     }
