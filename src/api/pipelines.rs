@@ -5,7 +5,7 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -15,6 +15,7 @@ use std::sync::Arc;
 use crate::api::view_models;
 use crate::application::services::ServiceError;
 use crate::application::srt_ingest::serialize_persisted_srt_ingest_policy;
+use crate::application::team::Principal;
 use restream_domain::domain::srt_ingest::SrtPipelineIngestConfig;
 
 use super::error::ApiError;
@@ -141,6 +142,7 @@ fn serialize_srt_ingest_policy(
 /// Lists persisted pipelines and reshapes them into the dashboard summary view.
 pub async fn pipelines_get_handler(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     if let Some(response) = require_authenticated(&state, &headers).await {
@@ -155,7 +157,11 @@ pub async fn pipelines_get_handler(
                 .iter()
                 .map(|pipeline| view_models::pipeline_response_json(pipeline, &endpoints))
                 .collect::<Vec<_>>();
-            Json(serde_json::json!({ "pipelines": pipelines })).into_response()
+            Json(super::redaction::for_principal(
+                &principal,
+                serde_json::json!({ "pipelines": pipelines }),
+            ))
+            .into_response()
         }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -165,6 +171,7 @@ pub async fn pipelines_get_handler(
 /// authenticated round-trip.
 pub async fn pipeline_detail_handler(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
@@ -182,13 +189,16 @@ pub async fn pipeline_detail_handler(
     };
     let ingest_host = state.ingest_host().await;
 
-    Json(serde_json::json!({
-        "pipeline": view_models::pipeline_response_json(
-            &pipeline,
-            &state.publish_endpoints(&ingest_host),
-        ),
-        "outputs": view_models::output_response_json_list(&outputs),
-    }))
+    Json(super::redaction::for_principal(
+        &principal,
+        serde_json::json!({
+            "pipeline": view_models::pipeline_response_json(
+                &pipeline,
+                &state.publish_endpoints(&ingest_host),
+            ),
+            "outputs": view_models::output_response_json_list(&outputs),
+        }),
+    ))
     .into_response()
 }
 

@@ -76,7 +76,25 @@ pub struct StateDelta {
     pub removed_graphs: Vec<String>,
 }
 
+impl RuntimeState {
+    /// Clears stream keys and credential-bearing URLs from every input so a
+    /// viewer session can read the state without receiving publish secrets.
+    pub(crate) fn hide_secrets_from_viewer(&mut self) {
+        for input in &mut self.inputs {
+            input.hide_secrets_from_viewer();
+        }
+    }
+}
+
 impl StateDelta {
+    /// Clears stream keys and credential-bearing URLs from input deltas sent
+    /// to a viewer session.
+    pub(crate) fn hide_secrets_from_viewer(&mut self) {
+        for input in &mut self.inputs {
+            input.hide_secrets_from_viewer();
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.pipelines.is_empty()
             && self.outputs.is_empty()

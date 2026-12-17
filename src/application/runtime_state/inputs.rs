@@ -68,7 +68,9 @@ pub struct InputState {
     /// the backups in the order they were added.
     pub position: u32,
     pub label: String,
-    pub stream_key: String,
+    /// The publish key; `None` in a viewer response, where publishing
+    /// credentials are hidden.
+    pub stream_key: Option<String>,
     pub role: PipelineInputRole,
     pub enabled: bool,
     pub selected: bool,
@@ -91,6 +93,16 @@ pub struct InputState {
     pub ingest_urls: Option<IngestUrls>,
     pub preview_url: String,
     pub runtime: InputRuntimeState,
+}
+
+impl InputState {
+    /// Hides the fields a viewer must not read: the stream key and the
+    /// credential-bearing source and publish URLs.
+    pub(crate) fn hide_secrets_from_viewer(&mut self) {
+        self.stream_key = None;
+        self.source_url = None;
+        self.ingest_urls = None;
+    }
 }
 
 /// The input's session; `connected: false` and nothing else without one.
@@ -171,7 +183,7 @@ pub(super) async fn project_inputs(
                 pipeline_id: input.pipeline_id.clone(),
                 position: *position,
                 label: input.label.clone(),
-                stream_key: input.stream_key.clone(),
+                stream_key: Some(input.stream_key.clone()),
                 role: input.role,
                 enabled: input.enabled,
                 selected: input.selected,

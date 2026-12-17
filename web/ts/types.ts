@@ -71,7 +71,8 @@ export interface PipelineInput {
   id: string;
   pipelineId: string;
   label: string;
-  streamKey: string;
+  /** Null in a viewer session, which cannot read publish credentials. */
+  streamKey: string | null;
   role: "primary" | "backup";
   enabled: boolean;
   selected: boolean;
@@ -173,10 +174,11 @@ export interface Publisher {
 export interface ConfigPipeline {
   id: string;
   name: string;
-  streamKey: string;
+  /** Null in a viewer session, which cannot read publish credentials. */
+  streamKey: string | null;
   inputSource?: string | null;
   srtIngestPolicy?: SrtPipelineIngestConfig | null;
-  ingestUrls?: IngestUrls;
+  ingestUrls?: IngestUrls | null;
   fileIngest?: PipelineFileIngestState | null;
 }
 
@@ -186,7 +188,7 @@ export interface PipelineFileIngestState {
   filename?: string;
   playlist?: string[];
   nowPlaying?: number | null;
-  streamKey?: string;
+  streamKey?: string | null;
   loop?: boolean;
   startTime?: string;
   liveOptimized?: boolean;
@@ -198,7 +200,8 @@ export interface ConfigOutput {
   id: string;
   pipelineId: string;
   name: string;
-  url: string;
+  /** Null in a viewer session, which cannot read destination credentials. */
+  url: string | null;
   monitoringUrl?: string | null;
   config: OutputConfig;
   desiredState?: string;

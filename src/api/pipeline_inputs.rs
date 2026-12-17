@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -12,6 +12,8 @@ use restream_domain::domain::pipeline_input::{
     HeaderPair, PipelineInput, PipelineInputSource, PipelineInputSourceKind, PullAuth, PushAuth,
     VariantRule,
 };
+
+use crate::application::team::Principal;
 
 use super::error::ApiError;
 use super::state::{
@@ -508,6 +510,7 @@ fn validate_label(label: &str) -> Option<Response> {
 
 pub async fn pipeline_inputs_get_handler(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     Path(pipeline_id): Path<String>,
 ) -> Response {
@@ -527,10 +530,13 @@ pub async fn pipeline_inputs_get_handler(
     for input in &inputs {
         values.push(input_json(&state, input, &host).await);
     }
-    Json(serde_json::json!({
-        "inputs": values,
-        "selectedInputId": selected_input_id,
-    }))
+    Json(super::redaction::for_principal(
+        &principal,
+        serde_json::json!({
+            "inputs": values,
+            "selectedInputId": selected_input_id,
+        }),
+    ))
     .into_response()
 }
 

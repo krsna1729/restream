@@ -10,7 +10,6 @@
 //! redirect's hop into loopback, link-local (cloud metadata) or a private
 //! range, unless the source itself is there.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,6 +21,8 @@ use url::Host;
 
 use super::digest;
 use crate::hls_ingest::{BodyError, ObjectBody};
+pub(super) use crate::net_guard::PrivateTarget;
+use crate::net_guard::{GuardedResolver, host_refused, ip_refused};
 use crate::resolver::{DEFAULT_RESOLVE_TIMEOUT, Resolver};
 use restream_domain::domain::pipeline_input::{HeaderPair, PullAuth};
 
@@ -219,53 +220,6 @@ fn hex_nonce(bytes: [u8; 16]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Whether `url`'s host is in an address range a pull must not reach on its
-/// own: loopback, link-local (cloud metadata lives at 169.254.169.254,
-/// 100.100.100.200, fd00:ec2::254 and their NAT64 forms), carrier-grade NAT,
-/// the private and unique-local ranges, and the `localhost` names.
-///
-/// The host comes from [`Url::host`], never from `host_str`: `host_str`
-/// returns an IPv6 literal *bracketed* (`"[::1]"`), which parses as no address
-/// at all, so a string guard would let every IPv6 loopback, link-local,
-/// unique-local and v4-mapped target through.
-///
-/// A literal is what is decided here: a name that *resolves* to one of these
-/// ranges (`ssrf.example` pointing at 169.254.169.254) is refused by the
-/// client's resolver ([`GuardedResolver`]), which judges every answer by the
-/// same rule before any connection is made.
-pub(super) fn host_refused(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Ipv4(address)) => ip_refused(IpAddr::V4(address)),
-        Some(Host::Ipv6(address)) => ip_refused(IpAddr::V6(address)),
-        Some(Host::Domain(name)) => localhost_name(name),
-        None => false,
-    }
-}
-
-/// Whether an address is in one of the refused ranges. The literal guard above
-/// and the resolver below share it, so a name and the address it resolves to
-/// are judged by one rule.
-pub(super) fn ip_refused(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => ipv4_refused(address),
-        IpAddr::V6(address) => match embedded_ipv4(address) {
-            // ::ffff:a.b.c.d and the NAT64 prefix 64:ff9b::/96 both carry an
-            // IPv4 address: the metadata endpoint can be reached that way
-            // round too.
-            Some(embedded) => ipv4_refused(embedded),
-            None => {
-                let octets = address.octets();
-                address.is_loopback()
-                    || address.is_unspecified()
-                    // fe80::/10, link-local.
-                    || (octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80)
-                    // fc00::/7, unique local (fd00:ec2::254 is metadata too).
-                    || (octets[0] & 0xfe) == 0xfc
-            }
-        },
-    }
-}
-
 /// Whether the source's host resolves into a refused range: a source there
 /// says the operator meant an internal origin. A name that does not resolve
 /// by [`DEFAULT_RESOLVE_TIMEOUT`] is not private; the fetch reports it.
@@ -279,91 +233,6 @@ pub(super) async fn source_resolves_private(resolver: &Resolver, url: &Url) -> b
         Ok(addresses) => addresses.iter().any(|address| ip_refused(address.ip())),
         Err(_) => false,
     }
-}
-
-/// The pull client's resolver. Every name the client connects to — the
-/// source, each variant, segment and map host, and each redirect target —
-/// resolves here, and a set of answers that is not entirely public is refused
-/// unless the pull is allowed private targets. The client connects to the
-/// addresses returned, so the address checked is the address connected to:
-/// a name cannot rebind between the check and the connect.
-#[derive(Clone)]
-struct GuardedResolver {
-    resolver: Arc<Resolver>,
-    allow_private: bool,
-}
-
-/// A name the guarded resolver refused: it resolved into a refused range.
-#[derive(Debug)]
-pub(super) struct PrivateTarget(String);
-
-impl std::fmt::Display for PrivateTarget {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "{} resolves to a private, loopback or link-local address",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for PrivateTarget {}
-
-impl reqwest::dns::Resolve for GuardedResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let GuardedResolver {
-            resolver,
-            allow_private,
-        } = self.clone();
-        Box::pin(async move {
-            let host = name.as_str().to_string();
-            let deadline = Instant::now() + DEFAULT_RESOLVE_TIMEOUT;
-            let addresses = resolver.resolve(&host, 0, deadline).await?;
-            if !allow_private && addresses.iter().any(|address| ip_refused(address.ip())) {
-                return Err(
-                    Box::new(PrivateTarget(host)) as Box<dyn std::error::Error + Send + Sync>
-                );
-            }
-            let addresses: reqwest::dns::Addrs = Box::new(addresses.into_iter());
-            Ok(addresses)
-        })
-    }
-}
-
-/// The IPv4 address an IPv6 literal carries, when it carries one:
-/// `::ffff:0:0/96` (v4-mapped) and `64:ff9b::/96` (the well-known NAT64
-/// prefix, whose low 32 bits are the destination).
-fn embedded_ipv4(address: Ipv6Addr) -> Option<Ipv4Addr> {
-    if let Some(mapped) = address.to_ipv4_mapped() {
-        return Some(mapped);
-    }
-    let [first, second, third, fourth, gap @ .., a, b, c, d] = address.octets();
-    let is_nat64 = [first, second, third, fourth] == [0x00, 0x64, 0xff, 0x9b]
-        && gap.iter().all(|byte| *byte == 0);
-    is_nat64.then_some(Ipv4Addr::new(a, b, c, d))
-}
-
-/// `localhost` in the forms a URL can carry it (RFC 6761): the name, the name
-/// with a trailing dot, and any name under it.
-fn localhost_name(name: &str) -> bool {
-    let name = name.strip_suffix('.').unwrap_or(name);
-    name.eq_ignore_ascii_case("localhost")
-        || name
-            .rsplit_once('.')
-            .is_some_and(|(_, label)| label.eq_ignore_ascii_case("localhost"))
-}
-
-fn ipv4_refused(address: Ipv4Addr) -> bool {
-    let [first, second, ..] = address.octets();
-    first == 0
-        || first == 10
-        || first == 127
-        || (first == 169 && second == 254)
-        // 172.16.0.0/12 (RFC 1918) and 100.64.0.0/10 (RFC 6598 carrier-grade
-        // NAT, where Alibaba Cloud's metadata endpoint 100.100.100.200 lives).
-        || (first == 172 && (16..=31).contains(&second))
-        || (first == 192 && second == 168)
-        || (first == 100 && (64..=127).contains(&second))
 }
 
 /// How a URL is rendered in a pull log line: scheme, host, port and path, with
@@ -509,10 +378,7 @@ pub(super) fn build_client(
         // default) resolves the target name itself, out of the guard's
         // sight, and an internal proxy's own name would be refused anyway.
         .no_proxy()
-        .dns_resolver(Arc::new(GuardedResolver {
-            resolver,
-            allow_private,
-        }))
+        .dns_resolver(Arc::new(GuardedResolver::on(resolver, allow_private)))
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .build()

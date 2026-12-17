@@ -2,12 +2,13 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use std::sync::Arc;
 
+use crate::application::team::Principal;
 use crate::db::log_types::AppLogFilters;
 use restream_domain::domain::state::StageBackendKind;
 use restream_domain::runtime::graph::{GraphRole, StageGraphPlan};
@@ -53,6 +54,7 @@ fn snapshot_generated_at(snapshot: &serde_json::Value) -> String {
 /// can compare actual and intended topology in one response.
 pub async fn pipeline_graph_handler(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     Path(pipeline_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -90,7 +92,7 @@ pub async fn pipeline_graph_handler(
             }),
         );
     }
-    Ok(Json(graph).into_response())
+    Ok(Json(super::redaction::for_principal(&principal, graph)).into_response())
 }
 
 /// Derives the current alert set for one pipeline from the immediate health
@@ -118,6 +120,7 @@ pub async fn pipeline_alerts_handler(
 /// health, graphs, alerts, recent events, and recent logs.
 pub async fn pipeline_diagnostics_context_handler(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     Path(pipeline_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -164,20 +167,23 @@ pub async fn pipeline_diagnostics_context_handler(
         })
         .await?;
 
-    Ok(Json(serde_json::json!({
-        "generatedAt": generated_at,
-        "pipelineId": pipeline_id,
-        "health": health,
-        "graph": {
-            "desired": stage_graph_plan_json(&desired_graphs.aggregate),
-            "desiredOutputs": stage_graph_plans_json(&desired_graphs.outputs),
-            "runtime": runtime_graph,
-        },
-        "alerts": alert_list,
-        "recentEvents": recent_events,
-        "recentLogs": recent_logs,
-        "backendStderrTail": backend_stderr_tail,
-    }))
+    Ok(Json(super::redaction::for_principal(
+        &principal,
+        serde_json::json!({
+            "generatedAt": generated_at,
+            "pipelineId": pipeline_id,
+            "health": health,
+            "graph": {
+                "desired": stage_graph_plan_json(&desired_graphs.aggregate),
+                "desiredOutputs": stage_graph_plans_json(&desired_graphs.outputs),
+                "runtime": runtime_graph,
+            },
+            "alerts": alert_list,
+            "recentEvents": recent_events,
+            "recentLogs": recent_logs,
+            "backendStderrTail": backend_stderr_tail,
+        }),
+    ))
     .into_response())
 }
 

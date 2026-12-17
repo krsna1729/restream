@@ -5,7 +5,7 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
 };
@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::api::runtime_views::{ResourceMapOptions, ResourceMapView};
+use crate::application::team::Principal;
 use crate::diag;
 use restream_engine::events;
 use restream_health::alerts;
@@ -491,12 +492,17 @@ pub async fn v1_overview_handler(
 
 pub async fn v1_engine_telemetry_handler(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     if let Some(response) = require_authenticated(&state, &headers).await {
         return response;
     }
-    Json(state.engine_telemetry().await).into_response()
+    Json(super::redaction::for_principal(
+        &principal,
+        state.engine_telemetry().await,
+    ))
+    .into_response()
 }
 
 /// Fixed-shape counters for capacity sampling: counts and byte sums
@@ -517,17 +523,23 @@ pub async fn v1_measure_handler(
 
 pub async fn v1_pipeline_telemetry_handler(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     Path(pipeline_id): Path<String>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     if let Some(response) = require_authenticated(&state, &headers).await {
         return response;
     }
-    Json(state.pipeline_telemetry(&pipeline_id).await).into_response()
+    Json(super::redaction::for_principal(
+        &principal,
+        state.pipeline_telemetry(&pipeline_id).await,
+    ))
+    .into_response()
 }
 
 pub async fn v1_stage_telemetry_handler(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     Path(stage_key): Path<String>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
@@ -535,7 +547,7 @@ pub async fn v1_stage_telemetry_handler(
         return response;
     }
     match state.stage_telemetry_by_display(&stage_key).await {
-        Some(val) => Json(val).into_response(),
+        Some(val) => Json(super::redaction::for_principal(&principal, val)).into_response(),
         None => (StatusCode::NOT_FOUND, "Stage not found").into_response(),
     }
 }

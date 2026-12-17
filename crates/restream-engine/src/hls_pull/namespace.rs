@@ -17,11 +17,12 @@ use std::time::Duration;
 use reqwest::Url;
 
 use super::PullError;
-use super::fetch::{host_refused, log_url};
+use super::fetch::log_url;
 use crate::hls_ingest::ObjectKind;
 use crate::hls_ingest::playlist::{
     self, Encryption, MasterPlaylist, MediaPlaylist, Playlist, SegmentEntry,
 };
+use crate::net_guard::host_refused;
 
 /// The container a pulled segment carries. A playlist that names an
 /// `EXT-X-MAP` carries fMP4 media; otherwise the URL's extension decides,

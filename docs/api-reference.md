@@ -194,17 +194,18 @@ Roles are ordered: `viewer` < `operator` < `admin`.
 
 | Role | May |
 |---|---|
-| `viewer` | Read every dashboard route except settings, stream keys, security, the team and the audit log |
+| `viewer` | Read every dashboard route except settings, stream keys, security, the team and the audit log; secret fields in viewer reads (`streamKey`, `sourceUrl`, `ingestUrls`, SRT `passphrase`, output `url`/`monitoringUrl`, telemetry `targetUrl`) are returned as `null` |
 | `operator` | Also change the plant (pipelines, inputs, outputs, media, file ingest, recording, the agent plane) and read settings and stream keys |
-| `admin` | Also change settings, security and custom encodings, and manage the team and read the audit log |
+| `admin` | Also change settings, security and custom encodings, delete outputs and pipelines, and manage the team and read the audit log |
 
 One layer in front of every `/api/v1/` handler (`authorize_and_audit` in
 `src/api/team.rs`) enforces `required_role(method, path)`
 (`src/application/team.rs`). Missing or invalid credentials get `401`, and a
 failed session or principal lookup gets `503`, before any handler runs. A
 session whose role is too low gets `403 { "error", "requiredRole",
-"effectiveRole" }` before any handler runs. Public `/api/*` misses and reads
-any session may make skip the lookup.
+"effectiveRole" }` before any handler runs. Every admitted request carries
+its resolved principal so a viewer read redacts secret fields based on the
+effective role, including a lower `viewAs` role.
 
 - **View as.** `POST /api/v1/auth/view-as` stores a lower role on the
   session; every check then uses `min(role, viewAs)`, so the preview is what
@@ -230,6 +231,8 @@ Rate limits: `GET` returns
 `{ "ok": true, "removed": n }`; an unknown scope is `400`. Scopes
 (`RateLimitScope` in `crates/restream-engine/src/security.rs`): `dashboard-login`,
 `rtmp-publish`, `srt-publish`, `srt-read`, `hls-publish`, `moq-publish`.
+Loopback addresses are exempt from publish scopes except `dashboard-login`
+and `hls-publish`, which arrive over the HTTP listener and may be proxied.
 
 ## Configuration and discovery
 
@@ -325,7 +328,7 @@ An unsupported URL is `400`; a failed or oversized fetch is `502`.
 | `POST` | `/api/v1/pipelines` | Create a pipeline (`201`) |
 | `GET` | `/api/v1/pipelines/:id` | One pipeline plus its outputs: `{ "pipeline", "outputs" }` |
 | `PATCH` | `/api/v1/pipelines/:id` | Update a pipeline |
-| `DELETE` | `/api/v1/pipelines/:id` | Delete a pipeline |
+| `DELETE` | `/api/v1/pipelines/:id` | Delete a pipeline (admin; inputs and outputs cascade) |
 | `GET` | `/api/v1/pipelines/:pipelineId/inputs` | List inputs with runtime state |
 | `POST` | `/api/v1/pipelines/:pipelineId/inputs` | Add a backup or HLS pull input (`201`) |
 | `PATCH` | `/api/v1/pipelines/:pipelineId/inputs/:inputId` | Rename, enable/disable or reconfigure an input |
@@ -447,9 +450,10 @@ returned.
 - On patch, absent `auth` keeps the credential, `none` clears it, any other
   variant replaces it. Disabling a pull input keeps `sourceUrl` and `auth`.
 
-`sourceUrl` is configuration and is returned in full, query included, so a
-signed URL's token is visible to any authenticated reader. Use an `auth` kind
-for anything that must stay write-only.
+`sourceUrl` is configuration: operators and admins receive it in full, query
+included, so a signed URL's token is visible to those roles; viewer responses
+return `sourceUrl` as `null`. Use an `auth` kind for anything that must stay
+write-only.
 
 #### SRT call inputs
 
@@ -469,8 +473,9 @@ outputs: `streamid`, `passphrase`, `pbkeylen`, `latency` (milliseconds,
 range-checked) and `bond=host:port,…` with `type=backup|broadcast`. A failed
 or dropped call is redialled after 1 s, doubling to 30 s while it keeps
 failing; disabling, deleting or changing the input hangs the call up. The
-`sourceUrl`, passphrase included, is returned in full like an SRT output URL;
-the dashboard masks the passphrase on its input cards.
+`sourceUrl`, passphrase included, is returned in full like an SRT output URL
+to operators and admins; viewers receive `null`. The dashboard masks the
+passphrase on its input cards.
 
 #### HLS push credentials
 
@@ -485,7 +490,10 @@ credential when changing the source kind to `hlsPull`.
 The encoder must send HTTP Basic authorization on every PUT, POST and
 DELETE, in addition to the stream key. Missing, malformed or wrong
 credentials receive `401` with a Basic challenge before the handler reads
-any body byte. No configured credential preserves key-only behavior.
+any body byte. No configured credential preserves key-only behavior. Failed
+Basic attempts consume the HLS publish rate-limit failures and can trip the
+same IP ban as an invalid stream key; a valid stream key does not clear the
+failure state until the Basic credential also passes.
 Credential checks run on a bounded blocking lane; saturation returns `503`
 with `Retry-After: 1`. Configuration writes can also return `503` while that
 lane is busy. Changes apply to the next object, including existing sessions.
@@ -538,7 +546,7 @@ keyframe if no complete GOP is cached. Promoting an idle input returns
 |---|---|---|
 | `POST` | `/api/v1/pipelines/:pipelineId/outputs` | Create an output, stopped (`201`) |
 | `PATCH` | `/api/v1/pipelines/:pipelineId/outputs/:outputId` | Update an output |
-| `DELETE` | `/api/v1/pipelines/:pipelineId/outputs/:outputId` | Delete an output |
+| `DELETE` | `/api/v1/pipelines/:pipelineId/outputs/:outputId` | Delete an output (admin) |
 | `POST` | `/api/v1/pipelines/:pipelineId/outputs/:outputId/start` | Set `desiredState=running` |
 | `POST` | `/api/v1/pipelines/:pipelineId/outputs/:outputId/stop` | Set `desiredState=stopped` |
 | `GET` | `/api/v1/pipelines/:pipelineId/outputs/:outputId/status` | Live or last egress status |
@@ -560,7 +568,8 @@ Create and update body (unknown fields are `400`):
 
 - Create and update return `{ "message", "output" }`; start and stop return
   `{ "message", "desiredState", "output" }`; delete returns
-  `{ "message": "Output deleted" }` or `404`.
+  `{ "message": "Output deleted" }` or `404`. Deleting an output needs an
+  admin, matching the agent plane's `removeOutput` approval role.
 - Updating the URL or `config` of an output that wants to run
   (`desiredState: running`, retries not exhausted) is `409`. Stop it first,
   or edit it once its retries are exhausted.
@@ -1703,8 +1712,10 @@ What each kind is sent:
 **Browser push.** A subscription is the browser's `PushSubscription.toJSON()`
 (`{ "endpoint", "keys": { "p256dh", "auth" } }`) plus `minSeverity`, and it
 belongs to the member who registers it. The endpoint must be `https` on a
-named public host: no address literals, `localhost` or `.local` names, so a
-member cannot point the engine at internal services. Messages are encrypted
+named public host; address literals, trailing-dot or `.local` names, and host
+names resolving into loopback, private, link-local or metadata ranges are
+refused. The push client does not follow redirects and ignores environment
+proxies, so the resolved connection target stays guarded. Messages are encrypted
 per RFC 8291 (`aes128gcm`) and signed with a VAPID key (RFC 8292) that the
 engine generates on first use and keeps in `meta`. Its `sub` claim is
 `RESTREAM_PUSH_SUBJECT`. `TTL` is one hour, and `Urgency` is `high` for a
@@ -1889,7 +1900,9 @@ All routes are `GET` and need the session cookie (`require_hls_access`).
 | `DELETE` | `/ingest/hls/:streamKey/*path` | Accepted and ignored (FFmpeg `delete_segments`) |
 
 The stream key is the credential. It is checked before any body byte is read,
-under the `hls-publish` rate-limit scope; no session cookie is used. These
+under the `hls-publish` rate-limit scope; no session cookie is used. Behind a
+loopback TLS proxy the proxy's address is what is counted, so failed attempts
+still consume the rate limit. These
 routes sit in `create_hls_ingest_router`, outside the 4 MiB API limit and the
 reconciler wake; their own limits apply (`HlsIngestLimits` in
 `crates/restream-engine/src/hls_ingest.rs`).

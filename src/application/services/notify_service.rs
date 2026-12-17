@@ -3,6 +3,7 @@
 //! event to everyone who wants it, with a bounded retry and a log of how
 //! each delivery ended.
 
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
 use futures_util::future::join_all;
@@ -10,7 +11,7 @@ use futures_util::future::join_all;
 use crate::application::notify::{
     ChannelKind, Delivery, EventKind, NotifyChannel, NotifyEvent, NotifySeverity, PushSubscription,
     RETRY_DELAYS_MS, jittered, push_payload, render_body, valid_channel_target,
-    valid_push_endpoint, wants, webhook_signature,
+    valid_push_endpoint_url, wants, webhook_signature,
 };
 use crate::application::ports::{NotifyTransport, PostOutcome};
 use crate::db::{DeadlineDb, notify_repo};
@@ -30,12 +31,20 @@ pub struct NotifyContext {
     pub push_subject: String,
 }
 
+/// Resolves a push endpoint host and reports whether any answer is private.
+pub type PushHostCheck = Arc<
+    dyn Fn(String, u16) -> Pin<Box<dyn std::future::Future<Output = Option<bool>> + Send>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 pub struct NotifyService {
     db: DeadlineDb,
     transport: Arc<dyn NotifyTransport>,
     context: Arc<OnceLock<NotifyContext>>,
     retry_delays_ms: Vec<u64>,
+    push_host_check: PushHostCheck,
 }
 
 /// A channel as created or edited; the service keeps the rest.
@@ -56,7 +65,18 @@ impl NotifyService {
             transport,
             context: Arc::new(OnceLock::new()),
             retry_delays_ms: RETRY_DELAYS_MS.to_vec(),
+            push_host_check: Arc::new(|host, port| {
+                Box::pin(async move {
+                    restream_engine::net_guard::host_resolves_private(&host, port).await
+                })
+            }),
         }
+    }
+
+    #[cfg(test)]
+    fn with_push_host_check(mut self, check: PushHostCheck) -> Self {
+        self.push_host_check = check;
+        self
     }
 
     /// Sets the installation context once, at startup.
@@ -231,7 +251,19 @@ impl NotifyService {
         &self,
         subscription: PushSubscription,
     ) -> ServiceResult<PushSubscription> {
-        if !valid_push_endpoint(&subscription.endpoint) || subscription.endpoint.len() > 2048 {
+        let Some(url) = valid_push_endpoint_url(&subscription.endpoint) else {
+            return Err(ServiceError::conflict(
+                "A push endpoint must be an https URL on a public host name.",
+            ));
+        };
+        if subscription.endpoint.len() > 2048 {
+            return Err(ServiceError::conflict(
+                "A push endpoint must be an https URL on a public host name.",
+            ));
+        }
+        let host = url.host_str().unwrap_or_default().to_string();
+        let port = url.port_or_known_default().unwrap_or(443);
+        if (self.push_host_check)(host, port).await == Some(true) {
             return Err(ServiceError::conflict(
                 "A push endpoint must be an https URL on a public host name.",
             ));

@@ -4,7 +4,7 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 
 use crate::api::view_models;
+use crate::application::team::Principal;
 
 use restream_domain::domain::output_spec::{
     OutputConfig, OutputProtocolConfig, OutputUrlScheme, ProtocolCapabilities, RecirculationTarget,
@@ -658,6 +659,7 @@ pub async fn outputs_stop_handler(
 /// pipeline or engine internals.
 pub async fn output_status_handler(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     Path((_pipeline_id, output_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
@@ -666,7 +668,7 @@ pub async fn output_status_handler(
     }
 
     match state.output_status(&output_id).await {
-        Some(status) => Json(status).into_response(),
+        Some(status) => Json(super::redaction::for_principal(&principal, status)).into_response(),
         None => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "output not active"})),

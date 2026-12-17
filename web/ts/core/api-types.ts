@@ -127,7 +127,7 @@ export type TelemetryMetrics = Record<string, number | string | boolean | null>;
 export interface TelemetryIngest {
   pipelineId?: string;
   protocol: string;
-  streamKey?: string;
+  streamKey?: string | null;
   uptimeSecs: number;
   bytesReceived: number;
   video?: unknown;
@@ -175,7 +175,7 @@ export interface TelemetryEgress {
   outputId: string;
   pipelineId?: string;
   protocol?: string;
-  targetUrl?: string;
+  targetUrl?: string | null;
   targetAddr?: string | null;
   status?: string;
   phase?: string;
@@ -380,7 +380,7 @@ export interface MediaFile {
 export interface IngestConfig {
   id: string;
   filename: string;
-  streamKey: string;
+  streamKey: string | null;
   loop: boolean;
   startTime: string;
   liveOptimized: boolean;
@@ -396,7 +396,7 @@ export interface PipelineFileIngestConfig {
   playlist?: string[];
   /** While running: the playlist item playing. */
   nowPlaying?: number | null;
-  streamKey?: string;
+  streamKey?: string | null;
   loop?: boolean;
   startTime?: string;
   liveOptimized?: boolean;

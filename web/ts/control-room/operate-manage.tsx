@@ -29,6 +29,7 @@ import { playlistRuntime, runtimeWords } from "./media-model.js";
 import { PipelineForm } from "./pipeline-form.js";
 import { usePolled } from "./polled.js";
 import { useGo } from "./router.js";
+import { useSession } from "./session.js";
 import { useLive } from "./store.js";
 import { When } from "./when-view.js";
 
@@ -42,6 +43,7 @@ export function PipelineBar(props: {
 }) {
   const { pipeline } = props;
   const go = useGo();
+  const canDelete = useSession().can("admin");
   const summary = usePolled<PipelineSummarySnapshot>(
     ["pipeline-summary", pipeline.id],
     () => getPipelineSummary(pipeline.id),
@@ -94,17 +96,19 @@ export function PipelineBar(props: {
         >
           Settings
         </button>
-        <span className="ml-auto">
-          <ConfirmDelete
-            label={`Delete pipeline ${pipeline.name}`}
-            question="Delete the pipeline, its inputs and destinations?"
-            onDelete={async () => {
-              const deleted = (await deletePipeline(pipeline.id)) !== null;
-              if (deleted) go({ workspace: "pipelines", pipelineId: null });
-              return deleted;
-            }}
-          />
-        </span>
+        {canDelete && (
+          <span className="ml-auto">
+            <ConfirmDelete
+              label={`Delete pipeline ${pipeline.name}`}
+              question="Delete the pipeline, its inputs and destinations?"
+              onDelete={async () => {
+                const deleted = (await deletePipeline(pipeline.id)) !== null;
+                if (deleted) go({ workspace: "pipelines", pipelineId: null });
+                return deleted;
+              }}
+            />
+          </span>
+        )}
       </div>
       {editing && (
         <PipelineForm

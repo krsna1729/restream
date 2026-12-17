@@ -411,6 +411,20 @@ impl HlsIngest {
         }
     }
 
+    /// Records a failed HLS push credential attempt against the client's
+    /// address and returns whether that failure tripped the publish ban.
+    pub fn record_push_auth_failure(&self, client_ip: &str) -> bool {
+        self.security
+            .record_failure_for(RateLimitScope::HlsPublish, client_ip)
+    }
+
+    /// Clears the client's HLS publish failures once both the stream key and
+    /// any configured Basic credential have passed.
+    pub fn record_push_auth_success(&self, client_ip: &str) {
+        self.security
+            .record_success_for(RateLimitScope::HlsPublish, client_ip);
+    }
+
     /// Resolve the stream key exactly as RTMP and SRT publish do.
     pub async fn authorize(
         &self,

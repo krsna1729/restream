@@ -87,7 +87,7 @@ export const PAGE_HELP: Record<Workspace, PageHelp> = {
     ],
     tour: [
       { target: PIPELINE_TABS, title: "One pipeline, five views", body: "Operate, Stream health, Monitor, Inspect and Logs all show the pipeline picked here." },
-      { target: '[aria-label="Pipeline controls"]', title: "Controls", body: "Record, play or stop a file source, edit the pipeline's settings, or delete it.", role: "operator" },
+      { target: '[aria-label="Pipeline controls"]', title: "Controls", body: "Record, play or stop a file source, or edit the pipeline's settings; deleting a pipeline needs an admin.", role: "operator" },
       { target: panel("operate-sources"), title: "Source deck", body: "Every input, which one is on air, and a live preview. Promote a backup to switch sources without stopping destinations." },
       { target: panel("operate-graph"), title: "Media path", body: "Click any stage to inspect it: its consumers, packet rate and the destinations behind it. The tabs switch to the destination list, a timeline and the preview." },
       { target: panel("operate-destinations"), title: "Destination matrix", body: "State, rate and the cause of any trouble, with start, stop and edit per destination." },

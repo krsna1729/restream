@@ -344,16 +344,15 @@ impl CatalogIngestAuthenticator {
         stream_key: &str,
         client_ip: &str,
     ) -> Result<AuthenticatedPipeline, PipelineAccessError> {
-        // The rate-limit scope, and whether an accepted key clears the
-        // client's earlier failures. An RTMP play is not rate limited; an
-        // accepted RTMP publish keeps the client's failure count.
-        let limit = match mode {
-            PipelineAccessMode::RtmpPublish => Some((RateLimitScope::RtmpPublish, false)),
+        // The rate-limit scope. An RTMP play is not rate limited; an accepted
+        // RTMP publish keeps the client's failure count.
+        let scope = match mode {
+            PipelineAccessMode::RtmpPublish => Some(RateLimitScope::RtmpPublish),
             PipelineAccessMode::RtmpPlay => None,
-            PipelineAccessMode::SrtPublish => Some((RateLimitScope::SrtPublish, true)),
-            PipelineAccessMode::SrtRead => Some((RateLimitScope::SrtRead, true)),
-            PipelineAccessMode::HlsPublish => Some((RateLimitScope::HlsPublish, true)),
-            PipelineAccessMode::MoqPublish => Some((RateLimitScope::MoqPublish, true)),
+            PipelineAccessMode::SrtPublish => Some(RateLimitScope::SrtPublish),
+            PipelineAccessMode::SrtRead => Some(RateLimitScope::SrtRead),
+            PipelineAccessMode::HlsPublish => Some(RateLimitScope::HlsPublish),
+            PipelineAccessMode::MoqPublish => Some(RateLimitScope::MoqPublish),
         };
         let snapshot = self.catalog.snapshot.load();
         let grant = match snapshot.keys.get(stream_key) {
@@ -362,13 +361,23 @@ impl CatalogIngestAuthenticator {
             // failure, so nothing is counted against its address.
             Some(Admission::Unreadable) => return Err(PipelineAccessError::InputUnreadable),
             None => {
-                if let Some((scope, _)) = limit {
+                if let Some(scope) = scope {
                     self.security.record_failure_for(scope, client_ip);
                 }
                 return Err(PipelineAccessError::InvalidStreamKey);
             }
         };
-        if let Some((scope, true)) = limit {
+        // An HLS input with Basic push auth has a second factor checked by the
+        // API after this admission. A valid stream key must not clear the
+        // client's failures until that factor passes too.
+        let clears_on_key = match mode {
+            PipelineAccessMode::RtmpPublish | PipelineAccessMode::RtmpPlay => false,
+            PipelineAccessMode::SrtPublish
+            | PipelineAccessMode::SrtRead
+            | PipelineAccessMode::MoqPublish => true,
+            PipelineAccessMode::HlsPublish => !matches!(&grant.push_auth, PushAuth::Basic { .. }),
+        };
+        if clears_on_key && let Some(scope) = scope {
             self.security.record_success_for(scope, client_ip);
         }
 
