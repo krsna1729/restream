@@ -81,12 +81,12 @@ export type InputState = { id: string, pipelineId: string,
  * Where the input sits in its pipeline's list: the primary first, then
  * the backups in the order they were added.
  */
-position: number, label: string,
+position: number, label: string, 
 /**
  * The publish key; `None` in a viewer response, where publishing
  * credentials are hidden.
  */
-streamKey: string | null, role: PipelineInputRole, enabled: boolean, selected: boolean, kind: PipelineInputSourceKind,
+streamKey: string | null, role: PipelineInputRole, enabled: boolean, selected: boolean, kind: PipelineInputSourceKind, 
 /**
  * The remote origin, for a pull input only.
  */
