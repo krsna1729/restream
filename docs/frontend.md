@@ -821,7 +821,7 @@ sequenceDiagram
   alt connect fails and certificateSha256 is set
     W->>O: connect again with serverCertificateHashes (sha-256 pin)
   end
-  W->>O: subscribe to grant.broadcast (announced: false)
+  W->>O: subscribe to grant.broadcast (follow: false)
   O-->>W: frames
   W-->>UI: first decoded frame: "live (MoQ)"
 ```
