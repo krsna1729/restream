@@ -18,12 +18,12 @@
     "daisyui": "^5.8.3",
     "fast-check": "^4.11.0",
     "tailwindcss": "^4.3.3",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "^7.0.2",
     "vite": "^8.4.2"
   },
   "dependencies": {
-    "@moq/watch": "^0.6.6",
+    "@moq/watch": "^0.22.0",
     "@tanstack/react-query": "^5.108.7",
     "@tanstack/react-router": "^1.171.0",
     "hls.js": "^1.7.5",

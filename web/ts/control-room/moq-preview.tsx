@@ -76,13 +76,11 @@ export function MoqPreview(props: { pipelineId: string; label: string; sourceCod
       if (ended) return session.close();
       const player = new Watch.Player({
         origin,
-        probe: session.probe,
         name: Watch.Net.Path.from(grant.broadcast),
-        canvas: element,
-        muted: true,
-        visible: "always",
         // The token names the broadcast; subscribe without waiting for an announce.
-        announced: false,
+        follow: false,
+        video: { canvas: element, visible: "always" },
+        audio: { muted: true },
       });
       const unwatchFrames = player.video.out.timestamp.subscribe((timestamp) => {
         if (timestamp === undefined || ended) return;
