@@ -1,6 +1,6 @@
 [package]
 name = "restream-srt"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
@@ -12,6 +12,6 @@ workspace = true
 [dependencies]
 restream-sync = { path = "../restream-sync" }
 bytes = "1.12"
-srt_proto = { package = "srt-proto", git = "https://github.com/krsna1729/srt-rs", rev = "6c786fef54a7667c23dd5b27b5ab0c6f2dc489a5" }
-srt-transport = { git = "https://github.com/krsna1729/srt-rs", rev = "6c786fef54a7667c23dd5b27b5ab0c6f2dc489a5", features = ["compio"] }
+srt_proto = { package = "srt-proto", git = "https://github.com/krsna1729/srt-rs", rev = "6880103216c474715498adf2bc0fae7a8c322712" }
+srt-transport = { git = "https://github.com/krsna1729/srt-rs", rev = "6880103216c474715498adf2bc0fae7a8c322712", features = ["compio"] }
 percent-encoding = "2"
