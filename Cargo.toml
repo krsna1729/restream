@@ -33,7 +33,7 @@ exclude = ["vendor/rml_rtmp"]
 
 # `restream-mcp` checks that its target reports the same version and commit.
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 
 [workspace.dependencies]
 rustls = { version = "0.23", default-features = false, features = ["logging", "prefer-post-quantum", "std", "tls12"] }

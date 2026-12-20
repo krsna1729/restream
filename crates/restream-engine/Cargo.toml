@@ -1,6 +1,6 @@
 [package]
 name = "restream-engine"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
@@ -78,8 +78,8 @@ shiguredo_mp4 = "2026.5.0"
 # srt-rs: pinned by commit (its history is in that repository). SRT ingress
 # and egress both run on `srt_transport::compio::Owner`; ingress attaches each
 # `owner_plans` entry with `Owner::listen_planned`.
-srt_proto = { package = "srt-proto", git = "https://github.com/krsna1729/srt-rs", rev = "6c786fef54a7667c23dd5b27b5ab0c6f2dc489a5" }
-srt-transport = { git = "https://github.com/krsna1729/srt-rs", rev = "6c786fef54a7667c23dd5b27b5ab0c6f2dc489a5", features = ["compio"] }
+srt_proto = { package = "srt-proto", git = "https://github.com/krsna1729/srt-rs", rev = "6880103216c474715498adf2bc0fae7a8c322712" }
+srt-transport = { git = "https://github.com/krsna1729/srt-rs", rev = "6880103216c474715498adf2bc0fae7a8c322712", features = ["compio"] }
 # Bounded shard command channel with both blocking and Future-based receive, so
 # a backend that owns a thread-affine completion runtime can await commands
 # alongside its own I/O without a second wake source.
