@@ -11,21 +11,21 @@
     "test:e2e": "cargo xtask frontend e2e"
   },
   "devDependencies": {
-    "@playwright/test": "^1.66.0",
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/cli": "^4.3.5",
-    "@types/react": "^19.3.3",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "daisyui": "^5.8.3",
     "fast-check": "^4.11.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.23.16",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.2"
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
   },
   "dependencies": {
-    "@moq/watch": "^0.22.0",
-    "@tanstack/react-query": "^5.108.7",
-    "@tanstack/react-router": "^1.171.0",
+    "@moq/watch": "^0.22.1",
+    "@tanstack/react-query": "^5.109.0",
+    "@tanstack/react-router": "^1.172.1",
     "hls.js": "^1.7.5",
     "react": "^19.3.0",
     "react-dom": "^19.3.1"
